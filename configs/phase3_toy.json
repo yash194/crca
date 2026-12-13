@@ -1,0 +1,21 @@
+{
+  "max_env_steps": 2500,
+  "episodes_per_update": 4,
+  "eval_every_steps": 500,
+  "eval_episodes": 8,
+  "eval_at_start": true,
+  "retries": 2,
+  "torch_threads": 1,
+  "actor_hidden_width": 64,
+  "critic_hidden_width": 64,
+  "mlp_width": 64,
+  "learning": {
+    "gamma": 0.99,
+    "tau": 0.005,
+    "actor_lr": 0.0003,
+    "critic_lr": 0.001,
+    "entropy_weight": 0.01,
+    "max_grad_norm": 10.0,
+    "counterfactual_chunk": 4096
+  }
+}

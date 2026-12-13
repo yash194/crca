@@ -1,0 +1,99 @@
+# CRCA on SMACv2
+
+Phase 1 defines the five concurrent objectives and implements the Terran 5v5 environment adapter, random-policy rollouts, padded episode batches and a replay check. See [the implementation plan](CRCA_SMACv2_Implementation_Plan.md#phase-1) for the acceptance criteria and subsequent phases.
+
+## Run Phase 1
+
+From this directory, use the existing Python 3.11 environment with the SMACv2 dependencies. For a fresh environment, install the local checkout with `python -m pip install -e ./smacv2`. Set `SC2PATH` if PySC2 does not find your StarCraft II installation. The map loader checks the installation's `Maps/` and `SC2Data/Maps/` directories and the bundled checkout. Pass `--map-file` to select a specific copy.
+
+```sh
+.venv/bin/python -B -m unittest discover -s tests -v
+.venv/bin/python -B -m crca.phase1 run --output runs/terran_phase1 --seed 2026
+.venv/bin/python -B -m crca.phase1 inspect runs/terran_phase1/rollouts/baseline_batch.npz --episode 0 --step 0
+```
+
+The default run requests 10 real smoke episodes, a separate 100-episode random baseline and a replay of one fixed action trace from a fresh StarCraft II process. The output directory must be new. For a quick live check pass `--smoke 1 --baseline 0 --no-replay`.
+
+| Run artifact | Contents |
+|---|---|
+| `config.json`, `runtime.json`, `schema.json` | Resolved settings and seeds, runtime revisions and game build, map checksum and feature names |
+| `scenarios.jsonl`, `episodes.jsonl` | Exact reset configurations, sampled slots and spawn coordinates, returns, outcomes, support coverage, timing and excluded attempts |
+| `rollouts/*_batch.npz` | Up to five complete episodes per split, with final frames, masks and shifted-action reconstruction through `EpisodeBatch` |
+| `replay_trace.json` | Reset configuration, fixed actions, rewards, episode boundaries and frame checksums |
+| `summary.json` | Win rate, returns, throughput, outcome and coverage counts, integrity results and replay agreement |
+
+## Data and objective definitions
+
+The [Terran config](configs/terran_5v5.json) follows the bundled Terran YAML and enables `state_timestep_number`. The expected native schema has 5 slots per team, 82 observation values per ally, 121 global state values, 11 action IDs and a 200-step limit. The central state includes normalized time, the previous joint action and the native shared cooldown/energy field. The regime descriptor contains the three configured unit-type probabilities and the reflected-spawn probability.
+
+The [objective definitions](crca/objectives.py) resolve group membership by each episode's actual sorted allied slots. T1 uses individual slots, T2 uses same-role groups with at least two members, T3 uses pairs of present roles, T4 uses Medivacs, and T5 uses the full team. The group function can restrict membership to living agents. These are the participant definitions for later diagnostics. Each rollout stores the scalar SMACv2 team reward, and the native `battle_won` flag supplies the win metric.
+
+The native finite horizon is terminal under this configuration. A continuing cutoff retains the final frame and permits bootstrapping. Dead units occupy their original slots with a forced no-op. The adapter records the local revision's visibility behavior. An unseen enemy can clear earlier enemy features during observation construction, as demonstrated by the test fixture.
+
+## Verification on this workspace
+
+The scripted tests exercise the native schema and action mapping, reset and termination handling, visibility, deterministic scenario generation, reward preservation, episode padding, the run artifacts and replay. The installed StarCraft II build 98745 exited during startup before PySC2 could connect. The live smoke episodes, baseline and replay are pending an API-capable launch. [Live run summary](runs/phase1_live/summary.json)
+
+## Run Phase 2
+
+Phase 2 uses PyTorch for five independent recurrent actors. Each slot has a 64-unit GRU and a policy head with a 64-unit hidden layer. The actor reads its own observation, one-hot previous action and unit type. The policy head also receives the regime descriptor. The rollout collector resets the actors' hidden states at the start of each episode.
+
+```sh
+.venv/bin/python -m pip install torch
+.venv/bin/python -B -m unittest discover -s tests -v
+.venv/bin/python -B -m crca.phase2 --output runs/terran_phase2 --seed 2026
+```
+
+The default run samples masked categorical actions for ten episodes. Pass `--greedy` for deterministic action selection with ties resolved by lowest legal action ID. The run saves `initial_actor.pt`, scenario manifests, per-step actor traces and an `actor_batch.npz`. Its summary reports probability normalization, illegal action mass, recurrent replay agreement, and entropy and action counts by unit type. Normalized entropy uses decisions with at least two legal actions.
+
+To use the policy outputs in a subsequent phase, load the batch with `EpisodeBatch.load` and call `actors.replay(batch)`. This reconstructs recurrent state from the beginning of each episode. It returns policy distributions for all frames, including the final observation, and selected log probabilities and entropy for valid living decisions.
+
+## Run Phase 3 on another machine
+
+Copy the project, including `smacv2/`, `crca/`, `configs/` and `tests/`. In the copied project, create a Python 3.11 environment and install the local SMACv2 package and PyTorch. StarCraft II must expose its local API. Set `SC2PATH` to the installation directory if PySC2 cannot find it.
+
+```sh
+python3.11 -m venv .venv
+.venv/bin/python -m pip install -e ./smacv2 torch
+.venv/bin/python -B -m unittest discover -s tests -v
+```
+
+Start with one real update and two held-out episodes. Supply a new output directory for each run.
+
+```sh
+.venv/bin/python -B -m crca.phase3 train --output runs/phase3_smoke \
+  --seed 2026 --updates 1 --eval-episodes 2 --no-eval-at-start
+.venv/bin/python -B -m crca.phase3 inspect runs/phase3_smoke --episode 0 --step 0
+```
+
+The default toy configuration runs to approximately 2,500 training environment steps, with up to four complete episodes per update and eight fixed held-out scenarios at step zero, every 500 steps and at the end. A joint action counts as one environment step. The trainer finishes an episode at the budget boundary, so the final number can exceed the requested budget. Held-out episodes use the same frozen categorical policy as rollouts and a separate scenario stream and simulator instance. This keeps the validation return comparison on-policy.
+
+```sh
+.venv/bin/python -B -m crca.phase3 train --output runs/phase3_toy --seed 2026
+.venv/bin/python -B -m crca.phase3 inspect runs/phase3_toy --episode 0 --step 0
+```
+
+The trainer initializes the actors and base critic from the run seed. Use `--device cuda` to place the models on an available CUDA GPU. The default single CPU thread suits this small pilot and can be changed in [the toy config](configs/phase3_toy.json). The learning rates, entropy coefficient and step budget in that config are starting values for the pilot.
+
+| Run artifact | What to inspect |
+|---|---|
+| `updates.jsonl` | TD RMSE and value scales, actor and critic gradient norms before clipping, policy change on the same histories, entropy, forced decisions, advantages and legal-action value spread |
+| `evaluations.jsonl` | Wins and episode counts, timeout rate, returns, length, Q versus realized discounted return, constant-reference RMSE, and target action-value spread. The constant is fitted to complete training episodes and is unavailable at step zero |
+| `validation_predictions.jsonl` | Initial predicted and realized discounted return for each held-out episode |
+| `episodes.jsonl`, `scenarios.jsonl`, `validation_scenarios.jsonl` | Outcomes, seeds, native reward scaling, team and spawn coverage, and trial interruptions |
+| `last_update.npz`, `last_batch.npz` | Latest update's legal counterfactual values, advantages, TD targets, next sampled actions, policy probabilities before and after, and the original episode inputs |
+| `latest.pt`, `step_*.pt` | Actor, online critic, target critic, optimizer states and progress. Numbered checkpoints correspond to completed evaluations during training |
+| `summary.json` | Completion status, step counts and final validation or failure details |
+
+The inspection command uses zero-based episode and step indices within the latest batch. For a terminal transition, check that the TD target equals its reward. A next action of `-1` marks a step with no bootstrap. For an active agent, compare the recorded action's Q with its policy-weighted counterfactual baseline. Their difference is the cached actor advantage. To see original observations and masks for a transition, run `python -m crca.phase1 inspect <run>/last_batch.npz` with the same indices.
+
+For the first toy run, check that the rollout and replay log probabilities agree, the TD values and gradients stay finite, and the critic's legal-action value spread is measurable. Read the held-out learning curve alongside these diagnostics. With eight evaluation episodes, each win changes the measured rate by 12.5 percentage points.
+
+To continue the base learner, give `--resume` the previous checkpoint, use a new output directory and set a larger **cumulative** budget.
+
+```sh
+.venv/bin/python -B -m crca.phase3 train --resume runs/phase3_toy/latest.pt \
+  --output runs/phase3_base_continued --steps 5000
+```
+
+Resume restores the next training scenario, optimizer states and target-sampling RNG. It starts a fresh StarCraft II process. Inspect the logged native reward denominator and runtime metadata when comparing resumed runs, since the simulator process state can affect reproducibility.
