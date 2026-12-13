@@ -6,6 +6,7 @@ import json
 from pathlib import Path
 import sys
 from time import perf_counter
+import traceback
 
 import numpy as np
 import torch
@@ -358,6 +359,7 @@ def run_phase3(args):
             "collected_steps_this_run": collected_steps,
             "validation_steps_this_run": eval_steps, "last_validation": latest_eval,
             "error": f"{type(error).__name__}: {error}",
+            "traceback": traceback.format_exc(),
         })
         raise
     write_json(output / "summary.json", {
@@ -394,6 +396,7 @@ def inspect_update(args):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--traceback", action="store_true", help="Show the Python traceback on failure")
     subcommands = parser.add_subparsers(dest="mode", required=True)
     train = subcommands.add_parser("train")
     train.add_argument("--config", type=Path, default=ROOT / "configs/terran_5v5.json")
@@ -415,7 +418,10 @@ def main():
     try:
         return run_phase3(args) if args.mode == "train" else inspect_update(args)
     except Exception as error:
-        print(f"{type(error).__name__}: {error}", file=sys.stderr)
+        if args.traceback:
+            traceback.print_exc()
+        else:
+            print(f"{type(error).__name__}: {error}", file=sys.stderr)
         return 1
 
 

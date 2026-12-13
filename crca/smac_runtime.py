@@ -13,11 +13,22 @@ SMAC_ROOT = ROOT / "smacv2"
 
 
 def local_smac():
+    package_dir = SMAC_ROOT / "smacv2"
+    if not (package_dir / "__init__.py").is_file():
+        raise FileNotFoundError(
+            f"SMACv2 source is missing at {package_dir}. From the CRCA root, "
+            "run 'git submodule update --init -- smacv2'."
+        )
     if str(SMAC_ROOT) not in sys.path:
         sys.path.insert(0, str(SMAC_ROOT))
     import smacv2
-    if Path(smacv2.__file__).resolve().parent != SMAC_ROOT / "smacv2":
-        raise RuntimeError(f"Expected the workspace SMACv2 checkout, found {smacv2.__file__}")
+
+    source = getattr(smacv2, "__file__", None)
+    if source is None or Path(source).resolve().parent != package_dir.resolve():
+        raise RuntimeError(
+            f"Expected the workspace SMACv2 checkout at {package_dir}, "
+            f"found {source or 'a namespace package'}. Start a fresh Python process from the CRCA root."
+        )
     from smacv2.env import StarCraftCapabilityEnvWrapper
     return StarCraftCapabilityEnvWrapper
 
@@ -31,6 +42,8 @@ class SmacRuntime:
         self.version = env_args.get("game_version")
         run_config = run_configs.get(version=self.version)
         self.map_name = maps.get(env_args["map_name"]).path
+        if run_config.data_dir is None:
+            raise ValueError("PySC2 did not resolve a StarCraft II data directory. Set SC2PATH to the game installation.")
         data_dir = Path(run_config.data_dir)
         candidates = [
             data_dir / "Maps" / self.map_name,

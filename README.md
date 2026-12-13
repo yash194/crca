@@ -4,7 +4,7 @@ Phase 1 defines the five concurrent objectives and implements the Terran 5v5 env
 
 ## Run Phase 1
 
-From this directory, use the existing Python 3.11 environment with the SMACv2 dependencies. For a fresh environment, install the local checkout with `python -m pip install -e ./smacv2`. Set `SC2PATH` if PySC2 does not find your StarCraft II installation. The map loader checks the installation's `Maps/` and `SC2Data/Maps/` directories and the bundled checkout. Pass `--map-file` to select a specific copy.
+From this directory, use the existing Python 3.11 environment with the SMACv2 dependencies. In a fresh Git checkout, run `git submodule update --init -- smacv2` before installing the local checkout with `python -m pip install -e ./smacv2`. Set `SC2PATH` if PySC2 does not find your StarCraft II installation. The map loader checks the installation's `Maps/` and `SC2Data/Maps/` directories and the bundled checkout. Pass `--map-file` to select a specific copy.
 
 ```sh
 .venv/bin/python -B -m unittest discover -s tests -v
@@ -50,7 +50,7 @@ To use the policy outputs in a subsequent phase, load the batch with `EpisodeBat
 
 ## Run Phase 3 on another machine
 
-Copy the project, including `smacv2/`, `crca/`, `configs/` and `tests/`. In the copied project, create a Python 3.11 environment and install the local SMACv2 package and PyTorch. StarCraft II must expose its local API. Set `SC2PATH` to the installation directory if PySC2 cannot find it.
+Use a Git clone with submodules initialized or copy the project, including the contents of `smacv2/`, `crca/`, `configs/` and `tests/`. For a Git clone, initialize the submodule with `git submodule update --init -- smacv2`. The file `smacv2/smacv2/__init__.py` should exist before installation. Create a Python 3.11 environment and install the local SMACv2 package and PyTorch. StarCraft II must expose its local API. Set `SC2PATH` to the installation directory if PySC2 cannot find it.
 
 ```sh
 python3.11 -m venv .venv
@@ -86,6 +86,8 @@ The trainer initializes the actors and base critic from the run seed. Use `--dev
 | `summary.json` | Completion status, step counts and final validation or failure details |
 
 The inspection command uses zero-based episode and step indices within the latest batch. For a terminal transition, check that the TD target equals its reward. A next action of `-1` marks a step with no bootstrap. For an active agent, compare the recorded action's Q with its policy-weighted counterfactual baseline. Their difference is the cached actor advantage. To see original observations and masks for a transition, run `python -m crca.phase1 inspect <run>/last_batch.npz` with the same indices.
+
+For a startup error, run `python -m crca.phase3 --traceback train` with the same training options and a fresh output directory. If a run directory was created, its `summary.json` also records the traceback.
 
 For the first toy run, check that the rollout and replay log probabilities agree, the TD values and gradients stay finite, and the critic's legal-action value spread is measurable. Read the held-out learning curve alongside these diagnostics. With eight evaluation episodes, each win changes the measured rate by 12.5 percentage points.
 
