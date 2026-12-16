@@ -132,3 +132,30 @@ at the start of the step. Steps with several possible healers retain the team
 total and leave each Medivac's amount unknown. The T4 probe also labels when a
 zero came from an omitted protobuf scalar in an otherwise present score message.
 When the score message itself is unavailable, the healing value stays unknown.
+
+## Probe T1 effective attacker damage
+
+On `t4rewardtest`, run all three controlled Terran 5v5 cases with:
+
+```sh
+python -m crca.t1_probe --output runs/t1_damage_controls
+```
+
+The probe runs one attacker against a surviving target, one attacker through a
+lethal hit, and two attackers sharing a target. The other allied slots are
+Medivacs. The lethal case weakens the target through ordinary attacks and uses
+an observed death to cap effective damage at the target's remaining HP. It
+compares the lethal HP loss with a typical earlier nonlethal drop as evidence of
+possible overkill.
+
+Read `summary.json` for each case verdict and `steps.jsonl` for the actual
+target HP, change in StarCraft II's team damage counter, cooldown changes and
+per-attacker T1 score. The candidate score is effective HP lost divided by
+`--damage-ref` (default 20), clipped to the range from zero to one. A disappearing
+target needs a death observation before it can be scored as lethal. When both
+attackers could have contributed, their individual scores remain unknown and
+the target's total effective HP loss is still reported.
+
+By default the probe collects intermediate game loops inside each decision for
+finer timing. Use `--case single_lethal` to select a particular case. The probe
+collects measurements for validation before they are used as training rewards.
