@@ -94,7 +94,7 @@ def observe_units(response, ally_tags):
     }
 
 
-def sample_between_game_loops(controller, snapshots, expected_count):
+def sample_between_game_loops(controller, snapshots, expected_count, *, after_observe=None):
     original_step = controller.step
 
     def step_with_observation(count=1):
@@ -102,9 +102,11 @@ def sample_between_game_loops(controller, snapshots, expected_count):
         # their normal step calls.
         if count != expected_count:
             return original_step(count)
-        for _ in range(count - 1):
+        for elapsed in range(1, count):
             original_step(1)
             snapshots.append(controller.observe())
+            if after_observe is not None:
+                after_observe(elapsed, snapshots[-1])
         return original_step(1)
 
     return patch.object(controller, "step", step_with_observation)

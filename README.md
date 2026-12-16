@@ -167,3 +167,40 @@ individual credit for the shared hit.
 By default the probe collects intermediate game loops inside each decision for
 finer timing. Use `--case single_lethal` to select a particular case. The probe
 collects measurements for validation before they are used as training rewards.
+
+## Probe T2 and T3 pair rewards
+
+On `t4rewardtest`, run the controlled cases followed by 20 ordinary Terran 5v5
+episodes in a new output directory.
+
+```sh
+python -m crca.relational_probe --output runs/t2_t3_verification --episodes 20
+```
+
+Use `--episodes 0` for controls only, `--no-controls` for ordinary episodes only,
+or `--task t2` and `--task t3` to select one probe. Ordinary episodes use
+seeded legal actions with a preference for available attacks and heals. Use
+`--policy random` for uniform legal actions.
+
+- **T2** checks a staggered same-target volley, a sole attacker with an eligible
+  partner, and an unresolved simultaneous volley. The staggered control uses a
+  24-game-loop decision and releases the second attacker after the first
+  observed impact. Ordinary battles use the configured step size and one joint
+  action per decision. The probe tracks weapon cooldown increases and attack
+  orders across decisions and checks observed HP loss against the player damage
+  counter. `--shot-window` bounds the pending shot evidence in game loops
+  (default 16). The pair score uses `--t2-damage-ref` (default 20 HP).
+- **T3** uses combat to injure the recipient. It checks damage landing on the
+  final decision of the post-heal window, damage landing after the window, and
+  a window cut short after a verified heal. A positive heal is assigned only
+  with a sole possible healer, a unique recipient supported by orders or
+  commands, and matching observed HP gain. `--window` defaults to 3 decisions
+  after the heal, and `--t3-heal-ref` and `--t3-damage-ref` default to 20 HP each.
+
+`summary.json` reports control verdicts and, for ordinary episodes, eligible
+pair decisions, verified positives, verified zeros, and masked labels with
+reasons. `steps.jsonl` records commands, game loops, hit evidence, damage
+counter reconciliation, and healing evidence. `pairs.jsonl` records the
+T2/T3 scores, including the shared enemy or the post-heal window. A masked
+score is `null`. The command exits with status 2 when a control is inconclusive
+or an ordinary episode is interrupted, and retains the run logs for inspection.
