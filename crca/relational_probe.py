@@ -23,6 +23,7 @@ from .t4_probe import enable_score, sample_between_game_loops
 
 T2_CASES = ("t2_staggered", "t2_single_attacker", "t2_unresolved")
 T3_CASES = ("t3_window_boundary", "t3_hit_after_window", "t3_truncated_window")
+T3_CONTROL_ENV = {"step_mul": 24, "move_amount": 5}
 
 
 def t2_labels(step, roles, damage_ref):
@@ -175,10 +176,12 @@ class Battle:
             "roles_by_tag": env.role_by_tag, "step_mul": env.native._step_mul,
         })
 
-    def step(self, actions, *, stop_after_heal=None, **kwargs):
+    def step(self, actions, *, stop_after_heal=None, control_attack=None, **kwargs):
         row = self.env.measure(actions, len(self.rows), **kwargs)
         if stop_after_heal is not None and row["healing"]["pair"] == stop_after_heal:
             row["collection_cutoff"] = "control_post_heal_cutoff"
+        if control_attack is not None:
+            row["control_attack"] = control_attack
         self.rows.append(row)
         append_json(self.args.output / "steps.jsonl", {**self.identity, **row})
         return row
@@ -205,6 +208,26 @@ def move_recipient(env, actions, slot):
         # Movement suppresses automatic firing while keeping the ally near the healer.
         actions[slot] = next((move for move in ((2, 3) if unit.pos.y <= 16 else (3, 2))
                               if env.frame.available_actions[slot, move]), 1)
+
+
+def keep_healing(env, actions, healer, recipient):
+    heal = env.target_action_offset + recipient
+    unit = env.native.agents[recipient]
+    if 0 < unit.health < unit.health_max and env.frame.available_actions[healer, heal]:
+        actions[healer] = heal
+
+
+def t3_attack(env, actions, recipient, preferred_target, offset):
+    unit = env.native.agents[recipient]
+    # The Marauder can only attack ground targets, even if the native range mask includes a Medivac.
+    legal = [i for i in np.flatnonzero(env.frame.available_actions[recipient, env.target_action_offset:])
+             if env.enemy_roles[i] != SUPPORT_ROLE]
+    target = preferred_target if preferred_target in legal else legal[0] if legal else None
+    if target is not None:
+        actions[recipient] = env.target_action_offset + target
+    return {"offset": offset, "recipient_alive": bool(env.frame.alive[recipient]),
+            "recipient_hp_before": float(unit.health), "legal_target_tags": [env.enemies[i] for i in legal],
+            "issued_target_tag": env.enemies[target] if target is not None else None}
 
 
 def t2_control(env, seed, case, args):
@@ -251,9 +274,10 @@ def t3_control(env, seed, case, args):
     scenario["scenario_id"] += f"-{case}"
     reset = scenario["reset_config"]
     reset["team_gen"]["ally_team"] = ["medivac", "marauder", "marine", "marine", "marine"]
-    reset["team_gen"]["enemy_team"] = ["marine", "marauder", "marauder", "marauder", "marauder"]
+    # One enemy Marine supplies the injury. The other enemies cannot damage the recipient.
+    reset["team_gen"]["enemy_team"] = ["marine"] + ["medivac"] * 4
     reset["ally_start_positions"]["item"] = [[9, 16], [11, 16], [4, 8], [4, 10], [4, 12]]
-    reset["enemy_start_positions"]["item"] = [[15, 16]] + [[28, y] for y in (12, 14, 18, 20)]
+    reset["enemy_start_positions"]["item"] = [[15, 16]] + [[29, y] for y in (6, 9, 23, 26)]
     battle = Battle(env, scenario, case, 0, args)
     healer, recipient = env.roles.index(SUPPORT_ROLE), env.roles.index("marauder")
     tags = [env.allies[healer], env.allies[recipient]]
@@ -263,10 +287,7 @@ def t3_control(env, seed, case, args):
     for _ in range(args.control_steps):
         actions = hold(env)
         move_recipient(env, actions, recipient)
-        heal = env.target_action_offset + recipient
-        unit = env.native.agents[recipient]
-        if 0 < unit.health < unit.health_max and env.frame.available_actions[healer, heal]:
-            actions[healer] = heal
+        keep_healing(env, actions, healer, recipient)
         row = battle.step(actions, stop_after_heal=stop_after_heal)
         if row["healing"]["pair"] == tags:
             anchor = row["decision"]
@@ -278,6 +299,8 @@ def t3_control(env, seed, case, args):
         battle.pairs("T3")
         return {"passed": False, "reason": "no_verified_heal_for_control_pair", "decisions": len(battle.rows)}
 
+    attempt = None
+    attack_row = None
     if stop_after_heal is None:
         last_offset = args.window + int(case == "t3_hit_after_window")
         for offset in range(1, last_offset + 1):
@@ -285,22 +308,46 @@ def t3_control(env, seed, case, args):
                 break
             actions = hold(env)
             move_recipient(env, actions, recipient)
-            attack = env.target_action_offset + target
-            if offset == last_offset and env.frame.available_actions[recipient, attack]:
-                actions[recipient] = attack
-            battle.step(actions, cutoff=offset == last_offset)
+            keep_healing(env, actions, healer, recipient)
+            if offset == last_offset:
+                attempt = t3_attack(env, actions, recipient, target, offset)
+                attack_row = battle.step(actions, cutoff=True, control_attack=attempt)
+            else:
+                battle.step(actions)
 
     pair, = [pair for pair in battle.pairs("T3") if pair["decision"] == anchor and pair["tags"] == tags]
     by_offset = {str(offset): damage_for(row, tags[1]) for offset, row in
                  enumerate(battle.rows[anchor + 1:], 1)}
+    shots = []
+    scheduled_hit = False
+    if attack_row is not None:
+        shots = [shot for shot in attack_row["damage"]["shots"] if shot["source"] == tags[1]]
+        shot_loops = {shot["loop"] for shot in shots}
+        scheduled_hit = (attack_row["damage"]["reconciled"] and any(
+            hit["source"] == tags[1] and hit["target"] == attempt["issued_target_tag"]
+            and hit["fired_loop"] in shot_loops for hit in attack_row["damage"]["hits"]
+        ))
     if case == "t3_window_boundary":
-        passed = (pair["status"] == "verified_positive" and (by_offset.get(str(args.window)) or 0) > 0
+        passed = (pair["status"] == "verified_positive" and scheduled_hit
                   and all(by_offset.get(str(offset)) == 0 for offset in range(1, args.window)))
     elif case == "t3_hit_after_window":
-        passed = pair["status"] == "verified_zero" and (by_offset.get(str(args.window + 1)) or 0) > 0
+        passed = pair["status"] == "verified_zero" and scheduled_hit
     else:
         passed = pair["reason"] == "post_heal_window_incomplete"
-    return {"passed": passed, "pair": pair, "recipient_damage_hp_by_offset": by_offset}
+    reason = None
+    if not passed and stop_after_heal is None:
+        if attempt is None:
+            reason = "battle_ended_before_scheduled_attack"
+        elif not attempt["recipient_alive"]:
+            reason = "recipient_died_before_scheduled_attack"
+        elif attempt["issued_target_tag"] is None:
+            reason = "no_legal_target_at_scheduled_attack"
+        elif not shots:
+            reason = "attack_issued_without_observed_shot"
+        elif not scheduled_hit:
+            reason = "no_attributable_impact_in_scheduled_decision"
+    return {"passed": passed, "reason": reason or (None if passed else "unexpected_window_score"), "pair": pair,
+            "recipient_damage_hp_by_offset": by_offset, "scheduled_attack": attempt, "scheduled_attack_shots": shots}
 
 
 def regular_actions(env, rng, policy):
@@ -376,7 +423,7 @@ def run(args):
         raise ValueError("This probe expects normal Terran action and health mechanics")
     args.output.mkdir(parents=True, exist_ok=False)
     tasks = ("T2", "T3") if args.task == "both" else (args.task.upper(),)
-    write_json(args.output / "config.json", {"environment": config, **{
+    write_json(args.output / "config.json", {"environment": config, "t3_control_env_overrides": T3_CONTROL_ENV, **{
         key: value for key, value in vars(args).items() if not isinstance(value, Path)
     }})
     result = {"controls": {}, "regular": None}
@@ -389,12 +436,12 @@ def run(args):
                 # Regular battles retain the configured step size and joint commands.
                 with ProbeEnv({**env_args, "step_mul": 24}, args.seed, runtime=runtime) as env:
                     run_controls(env, args, T2_CASES, t2_control, result["controls"])
-            if (args.controls and "T3" in tasks) or args.episodes:
+            if args.controls and "T3" in tasks:
+                with ProbeEnv({**env_args, **T3_CONTROL_ENV}, args.seed, runtime=runtime) as env:
+                    run_controls(env, args, T3_CASES, t3_control, result["controls"])
+            if args.episodes:
                 with ProbeEnv(env_args, args.seed, runtime=runtime) as env:
-                    if args.controls and "T3" in tasks:
-                        run_controls(env, args, T3_CASES, t3_control, result["controls"])
-                    if args.episodes:
-                        result["regular"] = regular_battles(env, args, tasks)
+                    result["regular"] = regular_battles(env, args, tasks)
     except Exception as error:
         result.update(status="blocked", error=f"{type(error).__name__}: {error}", traceback=traceback.format_exc())
         write_json(args.output / "summary.json", result)

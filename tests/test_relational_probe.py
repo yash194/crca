@@ -9,7 +9,9 @@ import numpy as np
 from s2clientprotocol.sc2api_pb2 import Action, ResponseObservation
 
 from crca.relational_evidence import DamageTracker, capture, measure_healing
-from crca.relational_probe import Battle, ProbeEnv, T3_CASES, counts, t2_labels, t3_control, t3_labels
+from crca.relational_probe import (
+    Battle, ProbeEnv, T3_CASES, T3_CONTROL_ENV, counts, run, t2_labels, t3_control, t3_labels,
+)
 
 
 ROLES = {"1": "marauder", "2": "marauder", "3": "medivac"}
@@ -39,7 +41,7 @@ def response(loop, damage=0, healing=0, hp=45, cooldowns=(0, 0), recipient_hp=40
 def row(decision, *, damage=None, healing=None, terminal=False):
     return {"decision": decision, "alive": list(ROLES), "terminal_complete": terminal,
             "game_loop_before": decision * 8, "game_loop_after": (decision + 1) * 8,
-            "damage": damage or {"hits": [], "reconciled": True},
+            "damage": damage or {"hits": [], "shots": [], "reconciled": True},
             "healing": healing or {"status": "verified_zero", "hp": 0, "pair": None}}
 
 
@@ -164,8 +166,12 @@ class RelationalEvidenceTests(unittest.TestCase):
     def test_t3_control_driver_places_attacks_and_cutoff_at_expected_offsets(self):
         class Fixture:
             roles = ("marauder", "marauder", "medivac")
-            enemy_roles = ("marine",)
+            enemy_roles = ("marine", "medivac")
             target_action_offset = 6
+
+            def __init__(self, step_mul=T3_CONTROL_ENV["step_mul"], ground_target_available=True):
+                self.step_mul = step_mul
+                self.ground_target_available = ground_target_available
 
             def make_scenario(self, seed):
                 return {"scenario_id": str(seed), "reset_config": {
@@ -174,15 +180,31 @@ class RelationalEvidenceTests(unittest.TestCase):
 
             def start(self, scenario, window):
                 self.role_by_tag = ROLES
-                self.allies, self.enemies = {0: "1", 1: "2", 2: "3"}, {0: "10"}
-                self.native = SimpleNamespace(_step_mul=8, agents={
+                self.allies, self.enemies = {0: "1", 1: "2", 2: "3"}, {0: "10", 1: "11"}
+                self.native = SimpleNamespace(_step_mul=self.step_mul, agents={
                     0: SimpleNamespace(health=40, health_max=125, pos=SimpleNamespace(y=16))})
                 self.frame = SimpleNamespace(available_actions=np.ones((3, 9), dtype=bool),
                                              alive=np.ones(3, dtype=bool))
+                self.frame.available_actions[:, 8:] = False
+                self.frame.available_actions[0, 6] = self.ground_target_available
 
             def measure(self, actions, decision, *, cutoff=False):
-                healing = {"status": "verified_pair", "hp": 4, "pair": ["3", "1"]} if actions[2] == 6 else None
-                damage = {"reconciled": True, "hits": [{"hp": 10, "source": "1"}]} if actions[0] == 6 else None
+                unit = self.native.agents[0]
+                healing = None
+                # Apply pressure after the anchor. Without continued healing the recipient dies before the shot.
+                if actions[2] == 6:
+                    healing = {"status": "verified_pair", "hp": 4, "pair": ["3", "1"]}
+                else:
+                    unit.health = max(0, unit.health - 20)
+                    if not unit.health:
+                        self.frame.alive[0] = False
+                        self.frame.available_actions[0, 1:] = False
+                damage = None
+                # This fixture models a launch too late for the old eight-loop decision.
+                if actions[0] == 6 and self.step_mul >= 10 and unit.health:
+                    damage = {"reconciled": True, "hits": [{"hp": 10, "source": "1", "target": "10",
+                                                            "fired_loop": 10}],
+                              "shots": [{"source": "1", "loop": 10}]}
                 return row(decision, healing=healing, damage=damage)
 
         with TemporaryDirectory() as directory:
@@ -191,8 +213,35 @@ class RelationalEvidenceTests(unittest.TestCase):
             outcomes = [t3_control(Fixture(), 12, case, args) for case in T3_CASES]
             self.assertTrue(all(result["passed"] for result in outcomes))
             self.assertEqual([result["pair"]["score"] for result in outcomes], [0.1, 0.0, None])
+            self.assertEqual([r["scheduled_attack"]["offset"] for r in outcomes[:2]], [3, 4])
+            self.assertEqual(outcomes[0]["scheduled_attack"]["recipient_hp_before"], 40)
             steps = [json.loads(line) for line in (args.output / "steps.jsonl").read_text().splitlines()]
             self.assertEqual(steps[-1]["collection_cutoff"], "control_post_heal_cutoff")
+            missed = t3_control(Fixture(step_mul=8), 12, "t3_window_boundary", args)
+            self.assertFalse(missed["passed"])
+            self.assertEqual(missed["reason"], "attack_issued_without_observed_shot")
+            airborne = t3_control(Fixture(ground_target_available=False), 12, "t3_window_boundary", args)
+            self.assertFalse(airborne["passed"])
+            self.assertEqual(airborne["reason"], "no_legal_target_at_scheduled_attack")
+            self.assertIsNone(airborne["scheduled_attack"]["issued_target_tag"])
+
+    def test_t3_control_timing_is_isolated_from_regular_battles(self):
+        with TemporaryDirectory() as directory:
+            path = Path(directory)
+            env_args = {"map_name": "10gen_terran", "step_mul": 8, "move_amount": 2,
+                        "capability_config": {"n_units": 5, "n_enemies": 5}}
+            config = path / "config.json"
+            config.write_text(json.dumps({"env_args": env_args}))
+            args = SimpleNamespace(config=config, output=path / "output", map_file=None, task="t3",
+                                   controls=True, episodes=1, seed=12)
+            with (patch("crca.relational_probe.SmacRuntime", return_value=SimpleNamespace(metadata={})),
+                  patch("crca.relational_probe.ProbeEnv") as factory,
+                  patch("crca.relational_probe.t3_control", return_value={"passed": True}),
+                  patch("crca.relational_probe.regular_battles", return_value={"interruptions": []}),
+                  patch("builtins.print")):
+                self.assertEqual(run(args), 0)
+            self.assertEqual([call.args[0] for call in factory.call_args_list],
+                             [{**env_args, **T3_CONTROL_ENV}, env_args])
 
     def test_regular_battle_persists_counts_and_pair_identity(self):
         env = SimpleNamespace(role_by_tag=ROLES, allies={0: "1", 1: "2", 2: "3"}, enemies={0: "10"},
