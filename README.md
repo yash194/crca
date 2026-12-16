@@ -99,3 +99,30 @@ To continue the base learner, give `--resume` the previous checkpoint, use a new
 ```
 
 Resume restores the next training scenario, optimizer states and target-sampling RNG. It starts a fresh StarCraft II process. Inspect the logged native reward denominator and runtime metadata when comparing resumed runs, since the simulator process state can affect reproducibility.
+
+## Probe T4 healing in Terran 5v5
+
+The T4 probe enables StarCraft II's score interface and reads
+`score_details.total_healed.life` before and after each decision. It runs a
+full-health control and a controlled heal with one injured ally and one Medivac,
+then samples ordinary random episodes. The controls check whether the score's
+change agrees with the recipient's observed HP gain. The probe writes diagnostics
+in its own run folder, with the native reward recorded alongside the healing data.
+
+```sh
+python -m crca.t4_probe --output runs/t4_probe
+python -m crca.t4_probe --output runs/t4_probe_fine --sample-game-loops
+```
+
+The optional finer observations divide one normal simulator decision interval into
+single game loops. The policy still sends one joint command for the interval.
+Use `--episodes 0` to run just the two controls, or `--no-controls` to collect
+random rollouts on a game build where the debug HP command is unavailable.
+
+Read `summary.json` for the control results and `steps.jsonl` for the
+counter values, allied HP, energy, heal commands, order targets, and action errors.
+A positive score delta is assigned to a Medivac when it was the only living one
+at the start of the step. Steps with several possible healers retain the team
+total and leave each Medivac's amount unknown. The T4 probe also labels when a
+zero came from an omitted protobuf scalar in an otherwise present score message.
+When the score message itself is unavailable, the healing value stays unknown.
