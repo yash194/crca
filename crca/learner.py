@@ -9,7 +9,8 @@ import torch
 from torch import Tensor, nn
 
 from .counterfactual import Counterfactuals, individual_counterfactuals
-from .objectives import TERRAN_ROLES
+from .objectives import SUPPORT_ROLE, TERRAN_ROLES
+from .task_rewards import TASKS, score_counts, task_participants, task_slices
 
 
 @dataclass(frozen=True)
@@ -40,6 +41,8 @@ class TeacherBatch:
     targets: Tensor
     counterfactuals: Counterfactuals
     next_actions: Tensor
+    task_targets: Tensor | None = None
+    task_advantages: Tensor | None = None
 
 
 @torch.no_grad()
@@ -70,11 +73,12 @@ def distribution(values, *, quantiles=False):
 
 
 class BaseLearner:
-    def __init__(self, actors, critic, config, *, target_seed):
+    def __init__(self, actors, critic, config, *, target_seed, tasks=None):
         self.actors = actors
         self.critic = critic
         self.target = deepcopy(critic).requires_grad_(False).eval()
         self.config = config
+        self.tasks = tasks
         self.actor_optimizer = torch.optim.Adam(actors.parameters(), lr=config.actor_lr)
         self.critic_optimizer = torch.optim.Adam(critic.parameters(), lr=config.critic_lr)
         self.target_generator = torch.Generator(device="cpu").manual_seed(target_seed)
@@ -93,6 +97,13 @@ class BaseLearner:
         actions = self._tensor(batch.actions, torch.long)
         histories = self.target.histories(batch)
         targets = self._tensor(batch.rewards, self.dtype)[rows, steps].clone()
+        value_function = self.target
+        task_targets = None
+        if self.tasks is not None:
+            if batch.task_rewards is None:
+                raise ValueError("Task training requires measured task rewards and masks")
+            task_targets = self._tensor(batch.task_rewards, self.dtype)[rows, steps].nan_to_num(nan=0.0)
+            value_function = self.target.all_values
         bootstrap = self._tensor(batch.bootstrap_allowed)[rows, steps]
         next_actions = actions.new_full((len(rows), actions.shape[-1]), -1)
         if bootstrap.any():
@@ -102,28 +113,70 @@ class BaseLearner:
                 next_prob.flatten(0, 1), 1,
                 generator=self.target_generator if generator is None else generator,
             ).reshape(next_prob.shape[:-1]).to(self.device)
-            targets[bootstrap] += self.config.gamma * self.target(
+            next_values = value_function(
                 states[next_rows, next_steps], histories[next_rows, next_steps],
                 next_joint, descriptors[next_rows],
             )
+            if task_targets is not None:
+                next_eligible = self._tensor(batch.task_eligible)[next_rows, next_steps]
+                task_targets[bootstrap] += self.config.gamma * next_values[:, 1:].masked_fill(~next_eligible, 0)
+                next_values = next_values[:, 0]
+            targets[bootstrap] += self.config.gamma * next_values
             next_actions[bootstrap] = next_joint
         counterfactuals = individual_counterfactuals(
-            self.target, states[rows, steps], histories[rows, steps],
+            value_function, states[rows, steps], histories[rows, steps],
             actions[rows, steps], descriptors[rows], probabilities[rows, steps],
             self._tensor(batch.available_actions)[rows, steps],
             self._tensor(batch.active_transitions)[rows, steps],
             chunk_size=self.config.counterfactual_chunk,
         )
-        return TeacherBatch(targets, counterfactuals, next_actions)
+        if task_targets is None:
+            return TeacherBatch(targets, counterfactuals, next_actions)
+        return TeacherBatch(targets, counterfactuals.channel(0), next_actions, task_targets,
+                            counterfactuals.advantages[..., 1:])
 
-    def values(self, batch):
+    def values(self, batch, *, include_tasks=False):
         rows, steps = self._tensor(batch.filled).nonzero(as_tuple=True)
         histories = self.critic.histories(batch)
-        return self.critic(
+        value_function = self.critic.all_values if include_tasks else self.critic
+        return value_function(
             self._tensor(batch.states, self.dtype)[rows, steps],
             histories[rows, steps], self._tensor(batch.actions, torch.long)[rows, steps],
             self._tensor(batch.regime_descriptor, self.dtype)[rows],
         )
+
+    def task_losses(self, batch, selected_logs, teacher, online):
+        """Fit observed TD targets and give each task's credit to its participants."""
+        roles = batch.unit_types.argmax(axis=-1)[:, None]
+        participants = task_participants(batch.active_transitions, roles)[batch.filled]
+        observations = batch.task_rewards[batch.filled]
+        eligible = batch.task_eligible[:, :-1][batch.filled]
+        if not np.array_equal(participants.any(axis=1), eligible):
+            raise ValueError("Task eligibility disagrees with the rollout's live participants")
+        valid = self._tensor(np.isfinite(observations))
+        residual = teacher.task_targets - online
+        critic_total = online.new_zeros(())
+        actor_total = online.new_zeros(())
+        metrics = {}
+        for task, channels, weight in zip(TASKS, task_slices(batch.actions.shape[-1]),
+                                          self.tasks.weights, strict=True):
+            observed = valid[:, channels]
+            member = participants[:, :, channels]
+            actor_valid = observed
+            if task == "T1" and self.tasks.weights[3] > 0:
+                # A Medivac's direct healing credit reaches its actor through T4.
+                non_support = np.broadcast_to(roles != TERRAN_ROLES.index(SUPPORT_ROLE), batch.actions.shape)
+                actor_valid = observed & self._tensor(non_support[batch.filled])
+            td = 0.5 * residual[:, channels][observed].square().mean() if observed.any() else online.new_zeros(())
+            advantage = teacher.task_advantages[:, :, channels].masked_fill(~self._tensor(member), 0)
+            pg = -(selected_logs[..., None] * advantage).sum(1)
+            pg = pg[actor_valid].mean() if actor_valid.any() else online.new_zeros(())
+            critic_total = critic_total + weight * td
+            actor_total = actor_total + weight * pg
+            metrics[task] = {**score_counts(observations[:, channels][eligible[:, channels]]), "weight": weight,
+                             "critic_td_loss": td.detach().item(), "policy_gradient_loss": pg.detach().item(),
+                             "actor_labels": int(actor_valid.sum())}
+        return critic_total, actor_total, metrics
 
     def _credit_metrics(self, batch, actor, credit):
         rows, steps = self._tensor(batch.filled).nonzero(as_tuple=True)
@@ -171,7 +224,8 @@ class BaseLearner:
             if not isfinite(log_error) or log_error > 1e-5:
                 raise ValueError(f"Rollout policy differs from replay by {log_error:g}")
         teacher = self.teacher(batch, actor.probabilities.detach())
-        joint_values = self.values(batch)
+        online = self.values(batch, include_tasks=self.tasks is not None)
+        joint_values = online if self.tasks is None else online[:, 0]
         delta = teacher.targets - joint_values
         td_loss = 0.5 * delta.square().mean()
         advantages = torch.zeros_like(actor.selected_log_probabilities)
@@ -180,13 +234,25 @@ class BaseLearner:
             actor.selected_log_probabilities, actor.entropy, advantages,
             filled, self.config.entropy_weight,
         )
+        critic_loss = td_loss
+        task_metrics = None
+        if self.tasks is not None:
+            task_td, task_pg, task_metrics = self.task_losses(
+                batch, actor.selected_log_probabilities[filled], teacher, online[:, 1:],
+            )
+            critic_loss = critic_loss + task_td
+            actor_loss = actor_loss + task_pg
+            task_metrics["T5"] = {"critic_td_loss": td_loss.detach().item(),
+                                  "policy_gradient_loss": pg_loss.detach().item(), "weight": 1.0,
+                                  "actor_labels": int(active.sum()), **score_counts(batch.rewards[batch.filled]),
+                                  "verified_negative": int((batch.rewards[batch.filled] < 0).sum())}
         if not torch.isfinite(teacher.counterfactuals.values).all() or not torch.isfinite(
-            torch.stack([td_loss, actor_loss]),
+            torch.stack([critic_loss, actor_loss]),
         ).all():
             raise FloatingPointError("Nonfinite critic values, TD loss or actor loss")
         self.actor_optimizer.zero_grad(set_to_none=True)
         self.critic_optimizer.zero_grad(set_to_none=True)
-        td_loss.backward()
+        critic_loss.backward()
         critic_norm = nn.utils.clip_grad_norm_(
             self.critic.parameters(), self.config.max_grad_norm, error_if_nonfinite=True,
         )
@@ -246,6 +312,14 @@ class BaseLearner:
             "actor_probabilities_before": actor.probabilities[:, :-1][filled].detach().cpu().numpy(),
             "actor_probabilities_after": updated.probabilities[:, :-1][filled].cpu().numpy(),
         }
+        if task_metrics is not None:
+            metrics.update(critic_loss=critic_loss.detach().item(), task_losses=task_metrics)
+            arrays.update(task_rewards=batch.task_rewards[batch.filled],
+                          task_eligible=batch.task_eligible[:, :-1][batch.filled],
+                          task_valid=np.isfinite(batch.task_rewards[batch.filled]),
+                          task_td_target=teacher.task_targets.cpu().numpy(),
+                          task_q_before_update=online[:, 1:].detach().cpu().numpy(),
+                          task_advantage=teacher.task_advantages.cpu().numpy())
         return metrics, arrays
 
     @torch.no_grad()

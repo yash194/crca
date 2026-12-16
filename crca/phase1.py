@@ -179,7 +179,7 @@ def inspect_batch(args):
         raise ValueError("Select a filled transition using zero-based episode and step indices")
     b, t = args.episode, args.step
     transition = {
-        "shapes": {key: list(value.shape) for key, value in vars(batch).items()},
+        "shapes": {key: list(value.shape) for key, value in vars(batch).items() if value is not None},
         "episode": b, "step": t,
         "current_state": batch.states[b, t].tolist(),
         "local_observations": batch.observations[b, t].tolist(),

@@ -7,7 +7,7 @@ from torch.nn import functional as F
 
 class BaseCritic(nn.Module):
     def __init__(self, agents, observation_width, state_width, actions, unit_types,
-                 descriptor_width, hidden_width=64, mlp_width=64):
+                 descriptor_width, hidden_width=64, mlp_width=64, *, task_width=0):
         super().__init__()
         self.architecture = dict(
             agents=agents, observation_width=observation_width, state_width=state_width,
@@ -25,6 +25,13 @@ class BaseCritic(nn.Module):
             nn.Linear(mlp_width, mlp_width), nn.ReLU(),
             nn.Linear(mlp_width, 1),
         )
+        if task_width:
+            self.architecture["task_width"] = task_width
+            self.task_value = nn.Sequential(
+                nn.Linear(self.input_width, mlp_width), nn.ReLU(), nn.Linear(mlp_width, task_width),
+            )
+        else:
+            self.task_value = None
 
     def histories(self, batch, *, include_terminal_frames=False):
         """Encode local histories independently from zero state on each sequence."""
@@ -42,9 +49,15 @@ class BaseCritic(nn.Module):
         rows = [gru(inputs[:, :, i])[0] for i, gru in enumerate(self.grus)]
         return torch.stack(rows, dim=2).masked_fill(~alive[..., None], 0)
 
-    def forward(self, states, histories, actions, descriptor):
+    def _value_inputs(self, states, histories, actions, descriptor):
         joint_one_hot = F.one_hot(actions, num_classes=self.actions).to(states.dtype)
-        inputs = torch.cat(
+        return torch.cat(
             (states, histories.flatten(-2), joint_one_hot.flatten(-2), descriptor), dim=-1,
         )
-        return self.value(inputs).squeeze(-1)
+
+    def forward(self, states, histories, actions, descriptor):
+        return self.value(self._value_inputs(states, histories, actions, descriptor)).squeeze(-1)
+
+    def all_values(self, states, histories, actions, descriptor):
+        inputs = self._value_inputs(states, histories, actions, descriptor)
+        return torch.cat((self.value(inputs), self.task_value(inputs)), dim=-1)

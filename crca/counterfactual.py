@@ -20,6 +20,10 @@ class Counterfactuals:
         minimum = self.values.masked_fill(~self.legal, torch.inf).amin(dim=-1)
         return (maximum - minimum).masked_fill(~self.legal.any(dim=-1), 0)
 
+    def channel(self, indices):
+        return Counterfactuals(self.actual[..., indices], self.values[..., indices], self.baseline[..., indices],
+                               self.advantages[..., indices], self.legal)
+
 
 @torch.no_grad()
 def individual_counterfactuals(critic, states, histories, actions, descriptor,
@@ -32,8 +36,11 @@ def individual_counterfactuals(critic, states, histories, actions, descriptor,
     if chunk_size < 1:
         raise ValueError("Counterfactual chunk size must be positive")
     actual = critic(states, histories, actions, descriptor)
+    scalar = actual.ndim == 1
+    if scalar:
+        actual = actual[:, None]
     legal = available & active.unsqueeze(-1)
-    values = actual.new_zeros(available.shape)
+    values = actual.new_zeros((*available.shape, actual.shape[-1]))
     rows, agents = active.nonzero(as_tuple=True)
     values[rows, agents, actions[rows, agents]] = actual[rows]
     alternatives = legal.clone()
@@ -44,9 +51,11 @@ def individual_counterfactuals(critic, states, histories, actions, descriptor,
         rows, agents, choices = replacements.unbind(dim=-1)
         changed_actions = actions[rows].clone()
         changed_actions[torch.arange(len(rows), device=rows.device), agents] = choices
-        values[rows, agents, choices] = critic(
+        replacement = critic(
             states[rows], histories[rows], changed_actions, descriptor[rows],
         )
-    baseline = (values * probabilities.masked_fill(~legal, 0)).sum(dim=-1)
-    advantages = (actual[:, None] - baseline).masked_fill(~active, 0)
-    return Counterfactuals(actual, values, baseline, advantages, legal)
+        values[rows, agents, choices] = replacement[:, None] if scalar else replacement
+    baseline = (values * probabilities.masked_fill(~legal, 0)[..., None]).sum(dim=2)
+    advantages = (actual[:, None] - baseline).masked_fill(~active[..., None], 0)
+    result = Counterfactuals(actual, values, baseline, advantages, legal)
+    return result.channel(0) if scalar else result

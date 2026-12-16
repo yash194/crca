@@ -1,12 +1,18 @@
 """Collect complete episodes using random, recurrent or replayed actions."""
 
+from __future__ import annotations
+
 from dataclasses import dataclass
 import math
 from time import perf_counter
+from typing import TYPE_CHECKING
 
 import numpy as np
 
 from .objectives import SUPPORT_ROLE, objective_participants
+
+if TYPE_CHECKING:
+    from .task_rewards import TaskConfig, TaskTrace
 
 
 @dataclass(frozen=True)
@@ -20,6 +26,7 @@ class Episode:
     unit_types: np.ndarray
     descriptor: np.ndarray
     summary: dict
+    task_trace: TaskTrace | None = None
 
     @property
     def length(self):
@@ -47,16 +54,17 @@ def sample_legal(frame, rng):
 
 
 def collect_episode(env, scenario, *, discount, rng=None, action_trace=None,
-                    policy=None, max_steps=None):
+                    policy=None, max_steps=None, task_config: TaskConfig | None = None):
     if sum(source is not None for source in (rng, action_trace, policy)) != 1:
         raise ValueError("Specify one action source: random generator, trace or policy")
     if max_steps is not None and max_steps < 1:
         raise ValueError("max_steps must be positive")
     start = perf_counter()
-    frames = [env.reset(scenario)]
+    frames = [env.start(scenario, task_config.shot_window) if task_config is not None else env.reset(scenario)]
     if policy is not None:
         policy.reset(env.unit_types, env.descriptor)
     decisions, transitions = [], []
+    task_steps = []
     native_total = 0.0
     heal_opportunities, heal_choices = 0, 0
     support = np.asarray([role == SUPPORT_ROLE for role in env.roles])
@@ -75,7 +83,12 @@ def collect_episode(env, scenario, *, discount, rng=None, action_trace=None,
         eligible = support & frame.alive & frame.available_actions[:, target_offset:].any(axis=1)
         heal_opportunities += int(eligible.sum())
         heal_choices += int((eligible & (np.asarray(actions) >= target_offset)).sum())
-        step = env.step(actions, external_cutoff=(max_steps == index + 1))
+        cutoff = max_steps == index + 1
+        if task_config is None:
+            step = env.step(actions, external_cutoff=cutoff)
+        else:
+            step, evidence = env.step_with_evidence(actions, index, cutoff=cutoff)
+            task_steps.append(evidence)
         native_total += env.last_native_reward
         decisions.append(actions)
         transitions.append(step)
@@ -116,12 +129,20 @@ def collect_episode(env, scenario, *, discount, rng=None, action_trace=None,
         "objective_participants": objective_participants(env.roles),
         "elapsed_seconds": perf_counter() - start,
     }
+    task_trace = None
+    if task_config is not None:
+        from .task_rewards import measure_tasks
+
+        task_trace = measure_tasks(task_steps, [env.allies[i] for i in range(len(env.roles))], env.roles,
+                                   np.stack([frame.alive for frame in frames]), rewards, task_config,
+                                   gamma=discount, complete=step.terminated or step.native_timeout)
+        summary["tasks"] = task_trace.summary
     return Episode(
         tuple(frames), np.array(decisions, dtype=np.int64), rewards,
         np.array([step.terminated for step in transitions]),
         np.array([step.truncated for step in transitions]),
         np.array([step.bootstrap_allowed for step in transitions]),
-        env.unit_types.copy(), env.descriptor.copy(), summary,
+        env.unit_types.copy(), env.descriptor.copy(), summary, task_trace,
     )
 
 

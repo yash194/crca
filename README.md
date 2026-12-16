@@ -217,3 +217,41 @@ counter reconciliation, and healing evidence. `pairs.jsonl` records the
 T2/T3 scores, including the shared enemy or the post-heal window. A masked
 score is `null`. The command exits with status 2 when a control is inconclusive
 or an ordinary episode is interrupted, and retains the run logs for inspection.
+
+## Train with T1–T5 rewards
+
+On `t4rewardtest`, enable the measured task objectives in the Phase 3 trainer.
+
+```sh
+python -m crca.phase3 train --task-rewards --output runs/tasks_smoke \
+  --updates 2 --eval-episodes 2 --no-eval-at-start
+```
+
+The trajectory records T1 per allied slot, T2 per same-role combat group, T3
+per Medivac/combat role group, and T4 once for the support group. T5 uses the
+native SMACv2 reward. Pair scores are averaged within the eligible role groups.
+An unresolved pair masks its group for that decision. T3 uses the next three
+decisions and stores its score at the heal decision after the window closes.
+Rollout and evaluation collect game-loop evidence with one joint action per
+decision. This adds simulator calls to collect attribution data.
+
+The roadmap defines each `J_k` as a discounted return. The trainer reports
+`C_k = -J_k` for episodes with complete measurements for that task, using the
+trainer's discount. Each task also has a masked TD loss and a policy-gradient
+term based on the frozen critic's legal-action counterfactual advantages.
+The native T5 weight is 1. The initial weights for T1–T4 are 0.1 each. T1
+retains the Medivac measurement and fits its value channel. The Medivac
+actor gets direct healing credit through T4 when its weight is positive.
+Native reward, win rate, and native value calibration remain available in the
+usual fields.
+
+The `task_rewards` object in a training config enables this mode and can
+override `weights` in T1–T4 order, `window`, `shot_window`, `t1_damage_ref`,
+`t2_damage_ref`, `t3_heal_ref`, `t3_damage_ref`, and `t4_heal_ref`. All reference
+scales default to 20 HP. The configured weights apply to both the task TD and
+actor losses. Start a fresh run for the task heads. Task-enabled checkpoints
+can resume with their saved configuration.
+
+- `task_measurements.jsonl` contains raw measurements, scores, and pair-level attribution from training and evaluation.
+- `updates.jsonl` contains `task_losses` and `task_costs`, with label and mask counts. `evaluations.jsonl` reports held-out `task_costs`.
+- `last_batch.npz` stores task rewards and eligibility. `python -m crca.phase3 inspect` shows their masks, TD targets, and values for the selected step.

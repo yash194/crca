@@ -1,6 +1,7 @@
 """Train and inspect the Phase 3 base actor–critic on SMACv2 Terran 5v5."""
 
 import argparse
+from contextlib import nullcontext
 from dataclasses import asdict, dataclass
 import json
 from pathlib import Path
@@ -18,8 +19,11 @@ from .critic import BaseCritic
 from .env_adapter import InterruptedEpisode, TerranEnv
 from .learner import BaseLearner, LearnerConfig
 from .phase1 import append_json, summarize, write_json
+from .relational_probe import ProbeEnv
 from .rollout import collect_episode
 from .smac_runtime import ROOT, SmacRuntime
+from .t4_probe import enable_score
+from .task_rewards import TaskConfig, task_channels
 
 
 @dataclass
@@ -86,7 +90,8 @@ def episode_and_trace(env, learner, *, scenario, action_seed, retries, output, s
             progress.collection_attempts += 1
         policy = ActorRolloutPolicy(learner.actors, seed=action_seed)
         try:
-            episode = collect_episode(env, scenario, discount=learner.config.gamma, policy=policy)
+            episode = collect_episode(env, scenario, discount=learner.config.gamma, policy=policy,
+                                      task_config=learner.tasks)
         except InterruptedEpisode as error:
             if progress is not None:
                 progress.excluded += 1
@@ -100,13 +105,36 @@ def episode_and_trace(env, learner, *, scenario, action_seed, retries, output, s
             append_json(output / "episodes.jsonl", {
                 **context, "attempt": attempt, "valid": True, **episode.summary,
             })
+            if episode.task_trace is not None:
+                append_json(output / "task_measurements.jsonl", {
+                    **context, "slot_tags": env.allies, "tasks": episode.task_trace.summary,
+                    "steps": episode.task_trace.details,
+                })
             return episode, policy.trace()["selected_log_probabilities"], attempt - 1
+
+
+def task_cost_metrics(episodes):
+    if episodes[0].task_trace is None:
+        return {}
+    metrics = {}
+    for name in episodes[0].task_trace.summary:
+        measurements = [episode.task_trace.summary[name] for episode in episodes]
+        costs = [item["discounted_cost"] for item in measurements if item["discounted_cost"] is not None]
+        label_count = {key: sum(item.get(key, 0) for item in measurements)
+                       for key in ("eligible", "verified_positive", "verified_zero", "verified_negative", "masked")}
+        if "pair_labels" in measurements[0]:
+            label_count["pair_labels"] = {key: sum(item["pair_labels"][key] for item in measurements)
+                                          for key in measurements[0]["pair_labels"]}
+        metrics[name] = {**label_count, "complete_cost_episodes": len(costs),
+                         "mean_discounted_cost": float(np.mean(costs)) if costs else None}
+    return {"task_costs": metrics}
 
 
 def evaluate(learner, runtime, env_args, seed, settings, progress, output):
     start = perf_counter()
     episodes, excluded = [], 0
-    with TerranEnv(env_args, seed_for(seed, 2), runtime=runtime) as env:
+    env_type = ProbeEnv if learner.tasks is not None else TerranEnv
+    with env_type(env_args, seed_for(seed, 2), runtime=runtime) as env:
         for index in range(settings["eval_episodes"]):
             scenario = env.make_scenario(seed_for(seed, 5, index, wide=True))
             episode, _, attempts = episode_and_trace(
@@ -141,6 +169,7 @@ def evaluate(learner, runtime, env_args, seed, settings, progress, output):
         "q_vs_discounted_return": calibration(online_q, labels, fit),
         "q_vs_discounted_return_by_outcome": by_outcome,
         "target_counterfactuals": credit,
+        **task_cost_metrics(episodes),
     }
     append_json(output / "evaluations.jsonl", result)
     print(f"eval step {progress.environment_steps}: "
@@ -149,7 +178,7 @@ def evaluate(learner, runtime, env_args, seed, settings, progress, output):
     return result
 
 
-def make_learner(env, settings, learning, seed, device):
+def make_learner(env, settings, learning, seed, device, tasks=None):
     slots, obs, actions, types = (env.spec.agents, env.spec.observation,
                                   env.spec.actions, env.spec.unit_types)
     dimensions = (slots, obs, actions, types, len(env.descriptor))
@@ -159,8 +188,9 @@ def make_learner(env, settings, learning, seed, device):
         critic = BaseCritic(
             slots, obs, env.spec.state, actions, types, len(env.descriptor),
             settings["critic_hidden_width"], settings["mlp_width"],
+            task_width=len(task_channels(slots)) if tasks is not None else 0,
         )
-    return BaseLearner(actors.to(device), critic.to(device), learning, target_seed=seed_for(seed, 7))
+    return BaseLearner(actors.to(device), critic.to(device), learning, target_seed=seed_for(seed, 7), tasks=tasks)
 
 
 def checkpoint(path, learner, progress, identity, env):
@@ -204,6 +234,7 @@ def run_phase3(args):
     environment = json.loads(args.config.read_text())
     settings = json.loads(args.training_config.read_text())
     learning = LearnerConfig(**settings.pop("learning"))
+    task_options = settings.pop("task_rewards", None)
     settings.setdefault("torch_threads", 1)
     if "discount" in environment and float(environment["discount"]) != learning.gamma:
         raise ValueError("Environment discount and learner gamma must agree")
@@ -222,6 +253,11 @@ def run_phase3(args):
     if device.type not in ("cpu", "cuda") or (device.type == "cuda" and not torch.cuda.is_available()):
         raise ValueError("Use cpu or an available cuda device")
     saved = torch.load(args.resume, map_location="cpu", weights_only=True) if args.resume else None
+    if task_options is None and saved:
+        task_options = saved["identity"].get("task_rewards")
+    task_flag = getattr(args, "task_rewards", None)
+    tasks = (TaskConfig(**(task_options or {}))
+             if task_flag is True or (task_flag is None and task_options is not None) else None)
     seed = args.seed if args.seed is not None else saved["identity"]["seed"] if saved else 2026
     if not 0 <= seed < 2**32:
         raise ValueError("Seed must fit in an unsigned 32-bit integer")
@@ -232,6 +268,7 @@ def run_phase3(args):
         "environment": environment, "trainer": settings, "learning": asdict(learning),
         "seed": seed, "device": str(device), "torch_version": str(torch.__version__),
         "max_new_updates": args.updates, "resume": str(args.resume) if args.resume else None,
+        **({"task_rewards": asdict(tasks)} if tasks is not None else {}),
     })
 
     env_args = environment["env_args"]
@@ -249,9 +286,12 @@ def run_phase3(args):
             "critic_hidden_width": settings["critic_hidden_width"],
             "mlp_width": settings["mlp_width"],
             **{key: runtime.metadata.get(key) for key in ("sc2_version", "map_sha256", "smacv2_commit")},
+            **({"task_rewards": asdict(tasks)} if tasks is not None else {}),
         }
-        with TerranEnv(env_args, seed_for(seed, 1), runtime=runtime) as env:
-            learner = make_learner(env, settings, learning, seed, device)
+        env_type = ProbeEnv if tasks is not None else TerranEnv
+        score_scope = enable_score() if tasks is not None else nullcontext()
+        with score_scope, env_type(env_args, seed_for(seed, 1), runtime=runtime) as env:
+            learner = make_learner(env, settings, learning, seed, device, tasks)
             if saved:
                 progress = restore(saved, learner, identity, env)
                 if progress.environment_steps >= settings["max_env_steps"]:
@@ -261,6 +301,7 @@ def run_phase3(args):
                 "actor_parameters": sum(p.numel() for p in learner.actors.parameters()),
                 "critic_parameters": sum(p.numel() for p in learner.critic.parameters()),
                 "observation_features": env.obs_features, "state_features": env.state_features,
+                **({"task_channels": task_channels(env.spec.agents)} if tasks is not None else {}),
             })
             checkpoint(output / "latest.pt", learner, progress, identity, env)
             new_updates = 0
@@ -323,6 +364,7 @@ def run_phase3(args):
                 }
                 append_json(output / "updates.jsonl", {
                     **progress_info, **metrics,
+                    **task_cost_metrics(episodes),
                     "batch_performance": summarize(
                         [ep.summary for ep in episodes], 0, collection_seconds,
                     ),
@@ -390,6 +432,17 @@ def inspect_update(args):
             {int(a): float(values[a]) for a in np.flatnonzero(legal)}
             for legal, values in zip(saved["counterfactual_legal"][index], saved["counterfactual_q"][index])
         ]
+        if "task_rewards" in saved:
+            result["tasks"] = {}
+            for column, name in enumerate(task_channels(len(result["alive"]))):
+                valid = bool(saved["task_valid"][index, column])
+                result["tasks"][name] = {
+                    "eligible": bool(saved["task_eligible"][index, column]), "valid": valid,
+                    "reward": float(saved["task_rewards"][index, column]) if valid else None,
+                    "td_target": float(saved["task_td_target"][index, column]) if valid else None,
+                    "online_value": float(saved["task_q_before_update"][index, column]),
+                }
+            result["tasks"]["T5"] = {"reward": result["reward"], "td_target": result["td_target"], "valid": True}
     print(json.dumps(result, indent=2, allow_nan=False))
     return 0
 
@@ -409,6 +462,8 @@ def main():
     train.add_argument("--updates", type=int, help="Cap updates in this invocation")
     train.add_argument("--eval-episodes", type=int, help="Override the held-out episodes per evaluation")
     train.add_argument("--eval-at-start", action=argparse.BooleanOptionalAction)
+    train.add_argument("--task-rewards", action=argparse.BooleanOptionalAction,
+                       help="Train on the verified task rewards alongside native T5")
     train.add_argument("--device", default="cpu")
     inspect = subcommands.add_parser("inspect")
     inspect.add_argument("run", type=Path)

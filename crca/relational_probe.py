@@ -117,15 +117,19 @@ class ProbeEnv(TerranEnv):
         return self._env.env
 
     def start(self, scenario, shot_window):
-        self.reset(scenario)
+        frame = self.reset(scenario)
         self.allies = {slot: str(unit.tag) for slot, unit in self.native.agents.items()}
         self.enemies = {slot: str(unit.tag) for slot, unit in self.native.enemies.items()}
         self.role_by_tag = {tag: self.roles[slot] for slot, tag in self.allies.items()}
         self.healers = [tag for tag, role in self.role_by_tag.items() if role == SUPPORT_ROLE]
         self.attackers = [tag for tag, role in self.role_by_tag.items() if role != SUPPORT_ROLE]
         self.tracker = DamageTracker(self.attackers, self.enemies.values(), shot_window)
+        return frame
 
-    def measure(self, actions, decision, *, cutoff=False, stagger=None, step_loops=None):
+    def measure(self, actions, decision, **kwargs):
+        return self.step_with_evidence(actions, decision, **kwargs)[1]
+
+    def step_with_evidence(self, actions, decision, *, cutoff=False, stagger=None, step_loops=None):
         actions = validate_actions(self.frame, actions)
         native = self.native
         before = capture(native._obs)
@@ -157,7 +161,7 @@ class ProbeEnv(TerranEnv):
             step = self.step(actions, external_cutoff=cutoff)
         responses = [*snapshots, native._obs]
         frames = [before, *(capture(response) for response in responses)]
-        return {
+        return step, {
             "decision": decision, "alive": alive, "actions": actions.tolist(), "staged_commands": staged,
             "game_loop_before": before.loop, "game_loop_after": frames[-1].loop,
             "damage_score_before": before.damage, "damage_score_after": frames[-1].damage,

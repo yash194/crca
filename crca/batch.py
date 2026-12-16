@@ -20,6 +20,8 @@ class EpisodeBatch:
     filled: np.ndarray
     unit_types: np.ndarray
     regime_descriptor: np.ndarray
+    task_rewards: np.ndarray | None = None
+    task_eligible: np.ndarray | None = None
 
     @classmethod
     def from_episodes(cls, episodes):
@@ -31,6 +33,10 @@ class EpisodeBatch:
         N, A = template.frames[0].available_actions.shape
         O = template.frames[0].observations.shape[-1]
         S = template.frames[0].state.shape[0]
+        task_trace = template.task_trace
+        if any((episode.task_trace is None) != (task_trace is None) for episode in episodes):
+            raise ValueError("Task measurements must be present for the entire batch")
+        task_width = task_trace.rewards.shape[-1] if task_trace is not None else 0
         batch = cls(
             observations=np.zeros((B, T + 1, N, O), dtype=np.float32),
             states=np.zeros((B, T + 1, S), dtype=np.float32),
@@ -44,6 +50,8 @@ class EpisodeBatch:
             filled=np.zeros((B, T), dtype=bool),
             unit_types=np.empty((B, *template.unit_types.shape), dtype=np.float32),
             regime_descriptor=np.empty((B, *template.descriptor.shape), dtype=np.float32),
+            task_rewards=np.full((B, T, task_width), np.nan) if task_width else None,
+            task_eligible=np.zeros((B, T + 1, task_width), dtype=bool) if task_width else None,
         )
         batch.available_actions[..., 0] = True  # safe normalization for unused frames
         for index, episode in enumerate(episodes):
@@ -72,6 +80,9 @@ class EpisodeBatch:
             batch.filled[index, transitions] = True
             batch.unit_types[index] = episode.unit_types
             batch.regime_descriptor[index] = episode.descriptor
+            if task_trace is not None:
+                batch.task_rewards[index, transitions] = episode.task_trace.rewards
+                batch.task_eligible[index, frames] = episode.task_trace.eligible
         batch.validate()
         return batch
 
@@ -136,6 +147,20 @@ class EpisodeBatch:
             raise ValueError("Invalid bootstrap flags")
         if not np.isfinite(self.rewards[self.filled]).all():
             raise ValueError("Stored rewards must be finite")
+        if (self.task_rewards is None) != (self.task_eligible is None):
+            raise ValueError("Task rewards and eligibility must be stored together")
+        if self.task_rewards is not None:
+            if self.task_rewards.ndim != 3:
+                raise ValueError("Task rewards must be [batch, time, participant]")
+            width = self.task_rewards.shape[-1]
+            if (not width or self.task_rewards.shape != (*transition_shape, width)
+                or self.task_eligible.shape != (*frames, width) or self.task_eligible.dtype != np.bool_):
+                raise ValueError("Inconsistent task dimensions or eligibility mask")
+            observed = np.isfinite(self.task_rewards)
+            if (np.isinf(self.task_rewards).any() or (observed & ~self.task_eligible[:, :-1]).any()
+                or (self.task_eligible & ~self.filled_frames[..., None]).any()
+                or ((self.task_rewards[observed] < 0) | (self.task_rewards[observed] > 1)).any()):
+                raise ValueError("Invalid task reward or eligibility on an unavailable frame")
         if not np.isfinite(self.observations[self.filled_frames]).all() or not np.isfinite(
             self.states[self.filled_frames],
         ).all():
@@ -149,7 +174,7 @@ class EpisodeBatch:
             raise ValueError("Stored action is unavailable")
 
     def save(self, path):
-        np.savez_compressed(Path(path), **vars(self))
+        np.savez_compressed(Path(path), **{key: value for key, value in vars(self).items() if value is not None})
 
     @classmethod
     def load(cls, path):
