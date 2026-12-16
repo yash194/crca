@@ -108,16 +108,22 @@ full-health control and a controlled heal with one injured ally and one Medivac,
 then samples ordinary random episodes. The controls check whether the score's
 change agrees with the recipient's observed HP gain. The probe writes diagnostics
 in its own run folder, with the native reward recorded alongside the healing data.
+If the debug HP command leaves the ally uninjured, the positive control falls
+back to a fresh battle and waits for an enemy to damage a living ally in heal
+range. The summary records the injury source and any debug attempt. A positive
+score during combat is recorded even if simultaneous damage prevents a clean HP
+comparison.
 
 ```sh
 python -m crca.t4_probe --output runs/t4_probe
 python -m crca.t4_probe --output runs/t4_probe_fine --sample-game-loops
+python -m crca.t4_probe --output runs/t4_combat --episodes 0 --injury-source combat
 ```
 
 The optional finer observations divide one normal simulator decision interval into
 single game loops. The policy still sends one joint command for the interval.
-Use `--episodes 0` to run just the two controls, or `--no-controls` to collect
-random rollouts on a game build where the debug HP command is unavailable.
+Use `--episodes 0` to run just the two controls, `--injury-source combat` to start
+with normal combat damage, or `--no-controls` to collect only random rollouts.
 
 Read `summary.json` for the control results and `steps.jsonl` for the
 counter values, allied HP, energy, heal commands, order targets, and action errors.

@@ -1,11 +1,15 @@
+import json
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
+import numpy as np
 from s2clientprotocol.sc2api_pb2 import RequestJoinGame, ResponseObservation
 
 from crca.t4_probe import (
-    HealingScore, enable_score, healing_delta, observe_units, read_healing_score,
+    HealingScore, enable_score, healing_delta, observe_units, read_healing_score, run_control,
     sample_between_game_loops,
 )
 
@@ -85,3 +89,53 @@ class HealingProbeTests(unittest.TestCase):
                 RemoteController.join_game(None, request)
             RemoteController.join_game(None, RequestJoinGame())
         self.assertEqual(observed, [True, False])
+
+    def test_debug_hp_unchanged_falls_back_to_combat_and_heals(self):
+        class ProbeFixture:
+            roles = ("marine", "medivac")
+            target_action_offset = 6
+
+            def make_scenario(self, seed):
+                return {
+                    "scenario_id": str(seed), "reset_config": {
+                        "team_gen": {}, "ally_start_positions": {}, "enemy_start_positions": {},
+                    },
+                }
+
+            def reset(self, scenario):
+                self.in_combat = scenario["scenario_id"].endswith("-t4-combat")
+                self.native = SimpleNamespace(
+                    agents={0: SimpleNamespace(tag=7, health=40, health_max=40)},
+                )
+                masks = np.zeros((2, 11), dtype=bool)
+                masks[:, 1] = True
+                masks[1, 6] = True
+                self.frame = SimpleNamespace(alive=np.ones(2, dtype=bool), available_actions=masks)
+
+            def injure_ally(self, slot):
+                return {"hp_before": 40, "hp_requested": 20, "hp_observed": 40, "injury_observed": False}
+
+            def probe_step(self, actions, *, finer_observations=False, cutoff=False):
+                marine = self.native.agents[0]
+                before = marine.health
+                if self.in_combat and actions[1] == 1:
+                    marine.health -= 10
+                if actions[1] == 6:
+                    marine.health += 4
+                return SimpleNamespace(terminated=False, truncated=cutoff), {
+                    "allies_before": {"7": {"hp": before}},
+                    "allies_after": {"7": {"hp": marine.health}},
+                    "team_healed_hp": 4 if actions[1] == 6 else 0,
+                    "heal_commands": [{"target_tag": "7"}] if actions[1] == 6 else [],
+                }
+
+        with TemporaryDirectory() as directory:
+            output = Path(directory)
+            result = run_control(ProbeFixture(), 10, 1, output, False, injure=True)
+            rows = [json.loads(line) for line in (output / "steps.jsonl").read_text().splitlines()]
+        self.assertEqual([row["case"] for row in rows], ["combat_setup", "injured_recipient"])
+        self.assertEqual(result["injury_source"], "combat")
+        self.assertFalse(result["debug_attempt"]["injury_observed"])
+        self.assertEqual(result["score_healed_hp"], 4)
+        self.assertEqual(result["matching_heal_decisions"], [0])
+        self.assertTrue(result["passed"])

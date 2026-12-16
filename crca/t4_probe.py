@@ -190,32 +190,83 @@ class HealingProbeEnv(TerranEnv):
             controller.step(1)
             self.native._obs = controller.observe()
             self.native.update_units()
-        if not 0 < self.native.agents[slot].health < original_hp:
-            raise RuntimeError("The controlled probe could not injure the recipient with the SC2 debug API")
         self.frame = self._snapshot(self.native.get_obs(), self.native.get_state())
+        observed_hp = float(self.native.agents[slot].health)
+        return {
+            "hp_before": float(original_hp), "hp_requested": float(value.value),
+            "hp_observed": observed_hp, "injury_observed": 0 < observed_hp < original_hp,
+        }
 
 
-def controlled_scenario(env, seed):
+def controlled_scenario(env, seed, *, combat=False):
     scenario = env.make_scenario(seed)
-    scenario["scenario_id"] += "-t4-control"
+    scenario["scenario_id"] += "-t4-combat" if combat else "-t4-control"
     config = scenario["reset_config"]
     config["team_gen"]["ally_team"] = ["medivac", "marine", "marine", "marine", "marine"]
     config["team_gen"]["enemy_team"] = ["marine"] * 5
     config["ally_start_positions"]["item"] = [[6, 16], [8, 16], [5, 14], [5, 18], [4, 16]]
     config["enemy_start_positions"]["item"] = [[27, y] for y in (12, 14, 16, 18, 20)]
+    if combat:
+        config["ally_start_positions"]["item"] = [[9, 16], [11, 16], [8, 14], [8, 18], [7, 16]]
+        config["enemy_start_positions"]["item"][0] = [15, 16]
     return scenario
 
 
-def run_control(env, seed, steps, output, finer_observations, *, injure):
-    scenario = controlled_scenario(env, seed)
-    case = "injured_recipient" if injure else "full_health_control"
+def prepare_combat_recipient(env, scenario, output, finer_observations, max_steps=24):
+    """Wait for the enemy to injure a living ally within the Medivac's heal range."""
     env.reset(scenario)
-    append_json(output / "scenarios.jsonl", {"case": case, **scenario})
+    append_json(output / "scenarios.jsonl", {"case": "combat_setup", **scenario})
     healer = env.roles.index(SUPPORT_ROLE)
-    targets = np.flatnonzero(env.frame.available_actions[healer, env.target_action_offset:])
-    if not targets.size:
-        raise RuntimeError("Controlled scenario has no legal heal target")
-    recipient = int(targets[0])
+    for decision in range(max_steps + 1):
+        if env.frame is None or not env.frame.alive[healer]:
+            break
+        reachable = np.flatnonzero(env.frame.available_actions[healer, env.target_action_offset:])
+        wounded = [
+            int(slot) for slot in reachable
+            if 0 < env.native.agents[slot].health < env.native.agents[slot].health_max
+        ]
+        if wounded:
+            return max(wounded, key=lambda slot: env.native.agents[slot].health_max
+                       - env.native.agents[slot].health)
+        if decision == max_steps:
+            break
+        actions = np.where(env.frame.alive, 1, 0)
+        step, row = env.probe_step(actions, finer_observations=finer_observations)
+        row.update(case="combat_setup", decision=decision, scenario_id=scenario["scenario_id"])
+        append_json(output / "steps.jsonl", row)
+        if step.terminated or step.truncated:
+            break
+    return None
+
+
+def run_control(env, seed, steps, output, finer_observations, *, injure, injury_source="auto"):
+    case = "injured_recipient" if injure else "full_health_control"
+    scenario = controlled_scenario(env, seed)
+    source, debug_attempt = "none", None
+    recipient = None
+    if not injure or injury_source != "combat":
+        env.reset(scenario)
+        append_json(output / "scenarios.jsonl", {"case": case, **scenario})
+        healer = env.roles.index(SUPPORT_ROLE)
+        targets = np.flatnonzero(env.frame.available_actions[healer, env.target_action_offset:])
+        if targets.size:
+            recipient = int(targets[0])
+            if injure:
+                debug_attempt = env.injure_ally(recipient)
+                source = "debug"
+                if not debug_attempt["injury_observed"]:
+                    recipient = None
+    if injure and recipient is None and injury_source != "debug":
+        source = "combat"
+        scenario = controlled_scenario(env, seed, combat=True)
+        recipient = prepare_combat_recipient(env, scenario, output, finer_observations)
+    if recipient is None:
+        return {
+            "passed": False, "injury_source": source, "debug_attempt": debug_attempt,
+            "reason": "No injured ally in heal range was observed" if injure
+                      else "No legal heal target was available for the full-health control",
+        }
+    healer = env.roles.index(SUPPORT_ROLE)
     tag = str(env.native.agents[recipient].tag)
     if injure:
         env.injure_ally(recipient)
@@ -223,6 +274,17 @@ def run_control(env, seed, steps, output, finer_observations, *, injure):
     rows = []
     for i in range(steps):
         actions = np.where(env.frame.alive, 1, 0)
+        if source == "combat":
+            # Give the recipient a chance to recover while the other Marines
+            # engage the opponent that supplied the injury.
+            for slot in np.flatnonzero(env.frame.alive):
+                if slot in (healer, recipient):
+                    continue
+                targets = np.flatnonzero(env.frame.available_actions[slot, env.target_action_offset:])
+                if targets.size:
+                    actions[slot] = env.target_action_offset + targets[0]
+            if env.frame.available_actions[recipient, 5]:  # Retreat west on this layout.
+                actions[recipient] = 5
         if env.frame.available_actions[healer, env.target_action_offset + recipient]:
             actions[healer] = env.target_action_offset + recipient
         step, row = env.probe_step(actions, finer_observations=finer_observations, cutoff=i + 1 == steps)
@@ -237,10 +299,24 @@ def run_control(env, seed, steps, output, finer_observations, *, injure):
     hp_gain = hp_end - hp_start if hp_end is not None else None
     match = score_total is not None and hp_gain is not None and abs(hp_gain - score_total) <= 0.05
     expected_gain = hp_gain is not None and (hp_gain > 0.05 if injure else abs(hp_gain) <= 0.05)
+    # Combat can include incoming damage. Look for an individual interval where
+    # the positive score delta matches the recipient's observed HP gain.
+    matching_heal_decisions = []
+    for row in rows:
+        before = row["allies_before"].get(tag)
+        after = row["allies_after"].get(tag)
+        amount = row["team_healed_hp"]
+        sent_heal_to_recipient = any(cmd["target_tag"] == tag for cmd in row["heal_commands"])
+        if before and after and sent_heal_to_recipient and amount is not None and amount > 0.05:
+            if abs(after["hp"] - before["hp"] - amount) <= 0.05:
+                matching_heal_decisions.append(row["decision"])
     return {
         "decisions": len(rows), "recipient_hp_gain": hp_gain,
         "score_healed_hp": score_total, "score_matches_recipient_hp_gain": match,
-        "passed": bool(match and expected_gain),
+        "injury_source": source, "debug_attempt": debug_attempt,
+        "score_increased": any(value is not None and value > 0.05 for value in deltas),
+        "matching_heal_decisions": matching_heal_decisions,
+        "passed": bool(matching_heal_decisions if source == "combat" else match and expected_gain),
     }
 
 
@@ -259,7 +335,7 @@ def run_probe(args):
     write_json(args.output / "config.json", {
         "environment": config, "seed": args.seed, "episodes": args.episodes,
         "controls": args.controls, "max_steps": args.max_steps, "control_steps": args.control_steps,
-        "sample_game_loops": args.sample_game_loops,
+        "sample_game_loops": args.sample_game_loops, "injury_source": args.injury_source,
     })
     result = {"controls": {}}
     statuses, command_statuses = Counter(), Counter()
@@ -273,7 +349,7 @@ def run_probe(args):
                     case = "injured_recipient" if injure else "full_health_control"
                     result["controls"][case] = run_control(
                         env, args.seed + offset, args.control_steps, args.output,
-                        args.sample_game_loops, injure=injure,
+                        args.sample_game_loops, injure=injure, injury_source=args.injury_source,
                     )
             for episode in range(args.episodes):
                 scenario = env.make_scenario(int(rng.integers(0, 2**63)))
@@ -317,6 +393,8 @@ def main():
     parser.add_argument("--max-steps", type=int, default=80)
     parser.add_argument("--controls", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--control-steps", type=int, default=5)
+    parser.add_argument("--injury-source", choices=("auto", "debug", "combat"), default="auto",
+                        help="How to injure the positive control's recipient (default: debug, then combat)")
     parser.add_argument("--sample-game-loops", action="store_true")
     args = parser.parse_args()
     try:
