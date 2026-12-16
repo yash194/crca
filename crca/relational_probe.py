@@ -2,12 +2,14 @@
 
 import argparse
 from collections import Counter
+from contextlib import nullcontext
 from itertools import combinations
 import json
 from math import isfinite
 from pathlib import Path
 import sys
 import traceback
+from unittest.mock import patch
 
 import numpy as np
 from s2clientprotocol.sc2api_pb2 import RequestAction
@@ -23,7 +25,9 @@ from .t4_probe import enable_score, sample_between_game_loops
 
 T2_CASES = ("t2_staggered", "t2_single_attacker", "t2_unresolved")
 T3_CASES = ("t3_window_boundary", "t3_hit_after_window", "t3_truncated_window")
-T3_CONTROL_ENV = {"step_mul": 24, "move_amount": 5}
+T3_CONTROL_ENV = {"step_mul": 8, "move_amount": 2}
+T3_ATTACK_LOOPS = 24
+T3_LAYOUTS = ("isolated_ground_attacker", "original_combat")
 
 
 def t2_labels(step, roles, damage_ref):
@@ -121,7 +125,7 @@ class ProbeEnv(TerranEnv):
         self.attackers = [tag for tag, role in self.role_by_tag.items() if role != SUPPORT_ROLE]
         self.tracker = DamageTracker(self.attackers, self.enemies.values(), shot_window)
 
-    def measure(self, actions, decision, *, cutoff=False, stagger=None):
+    def measure(self, actions, decision, *, cutoff=False, stagger=None, step_loops=None):
         actions = validate_actions(self.frame, actions)
         native = self.native
         before = capture(native._obs)
@@ -145,8 +149,11 @@ class ProbeEnv(TerranEnv):
                                "issued_at_game_loop": response.observation.game_loop})
                 native._controller.actions(RequestAction(actions=[command]))
 
-        with sample_between_game_loops(native._controller, snapshots, native._step_mul,
-                                       after_observe=release_second_attacker if stagger else None):
+        loops = native._step_mul if step_loops is None else step_loops
+        timing = patch.object(native, "_step_mul", loops) if step_loops is not None else nullcontext()
+        with (timing,
+              sample_between_game_loops(native._controller, snapshots, loops,
+                                        after_observe=release_second_attacker if stagger else None)):
             step = self.step(actions, external_cutoff=cutoff)
         responses = [*snapshots, native._obs]
         frames = [before, *(capture(response) for response in responses)]
@@ -176,8 +183,11 @@ class Battle:
             "roles_by_tag": env.role_by_tag, "step_mul": env.native._step_mul,
         })
 
-    def step(self, actions, *, stop_after_heal=None, control_attack=None, **kwargs):
+    def step(self, actions, *, stop_after_heal=None, control_attack=None, t3_pair=None, **kwargs):
+        before = t3_heal_state(self.env, *t3_pair) if t3_pair else None
         row = self.env.measure(actions, len(self.rows), **kwargs)
+        if t3_pair:
+            row["control_heal_state"] = {"before": before, "after": t3_heal_state(self.env, *t3_pair)}
         if stop_after_heal is not None and row["healing"]["pair"] == stop_after_heal:
             row["collection_cutoff"] = "control_post_heal_cutoff"
         if control_attack is not None:
@@ -210,11 +220,46 @@ def move_recipient(env, actions, slot):
                               if env.frame.available_actions[slot, move]), 1)
 
 
-def keep_healing(env, actions, healer, recipient):
+def t3_heal_state(env, healer, recipient):
+    carrier, ally = env.native.agents[healer], env.native.agents[recipient]
+    return {
+        "healer_hp": float(carrier.health), "healer_energy": float(carrier.energy),
+        "recipient_hp": float(ally.health), "recipient_max_hp": float(ally.health_max),
+        "healer_position": [float(carrier.pos.x), float(carrier.pos.y)],
+        "recipient_position": [float(ally.pos.x), float(ally.pos.y)],
+        "heal_available": (bool(env.frame.available_actions[healer, env.target_action_offset + recipient])
+                           if env.frame is not None else None),
+    }
+
+
+def move_toward(env, actions, slot, position):
+    start = env.native.agents[slot].pos
+    dx, dy = position.x - start.x, position.y - start.y
+    axes = sorted(((abs(dx), 4 if dx > 0 else 5), (abs(dy), 2 if dy > 0 else 3)), reverse=True)
+    actions[slot] = next((action for distance, action in axes
+                          if distance >= 1 and env.frame.available_actions[slot, action]), actions[slot])
+
+
+def t3_actions(env, healer, recipient, *, approach_target=None):
+    actions = hold(env)
+    move_recipient(env, actions, recipient)
+    if not env.frame.alive[healer] or not env.frame.alive[recipient]:
+        return actions
+    carrier, ally = env.native.agents[healer], env.native.agents[recipient]
     heal = env.target_action_offset + recipient
-    unit = env.native.agents[recipient]
-    if 0 < unit.health < unit.health_max and env.frame.available_actions[healer, heal]:
+    wounded = ally.health < ally.health_max
+    if wounded and env.frame.available_actions[healer, heal]:
         actions[healer] = heal
+    elif (carrier.pos.x - ally.pos.x) ** 2 + (carrier.pos.y - ally.pos.y) ** 2 > 2.5 ** 2:
+        move_toward(env, actions, healer, ally.pos)
+        if wounded:
+            move_toward(env, actions, recipient, carrier.pos)
+            return actions
+    if approach_target is not None:
+        enemy = env.native.enemies[approach_target]
+        if enemy.health > 0 and (enemy.pos.x - ally.pos.x) ** 2 + (enemy.pos.y - ally.pos.y) ** 2 > 3 ** 2:
+            move_toward(env, actions, recipient, enemy.pos)
+    return actions
 
 
 def t3_attack(env, actions, recipient, preferred_target, offset):
@@ -269,35 +314,58 @@ def t2_control(env, seed, case, args):
     return {"passed": passed, "pair": pair, "target_hits": targets}
 
 
-def t3_control(env, seed, case, args):
+def t3_trial(env, seed, case, args, layout, index):
     scenario = env.make_scenario(seed)
-    scenario["scenario_id"] += f"-{case}"
+    scenario["scenario_id"] += f"-{case}-{layout}"
+    scenario["t3_layout"] = layout
     reset = scenario["reset_config"]
     reset["team_gen"]["ally_team"] = ["medivac", "marauder", "marine", "marine", "marine"]
-    # One enemy Marine supplies the injury. The other enemies cannot damage the recipient.
-    reset["team_gen"]["enemy_team"] = ["marine"] + ["medivac"] * 4
     reset["ally_start_positions"]["item"] = [[9, 16], [11, 16], [4, 8], [4, 10], [4, 12]]
-    reset["enemy_start_positions"]["item"] = [[15, 16]] + [[29, y] for y in (6, 9, 23, 26)]
-    battle = Battle(env, scenario, case, 0, args)
+    if layout == "isolated_ground_attacker":
+        # A Marauder can wound the recipient without shooting the airborne healer.
+        reset["team_gen"]["enemy_team"] = ["marauder"] + ["medivac"] * 4
+        reset["enemy_start_positions"]["item"] = [[15, 16]] + [[29, y] for y in (6, 9, 23, 26)]
+    else:
+        # The original eight-loop setup produced a verified heal on the iMac.
+        reset["team_gen"]["enemy_team"] = ["marine"] + ["marauder"] * 4
+        reset["enemy_start_positions"]["item"] = [[15, 16]] + [[28, y] for y in (12, 14, 18, 20)]
+    battle = Battle(env, scenario, case, index, args)
     healer, recipient = env.roles.index(SUPPORT_ROLE), env.roles.index("marauder")
+    slots = healer, recipient
     tags = [env.allies[healer], env.allies[recipient]]
-    target = env.enemy_roles.index("marine")
+    target = env.enemy_roles.index("marauder" if layout == "isolated_ground_attacker" else "marine")
     stop_after_heal = tags if case == "t3_truncated_window" else None
     anchor = None
     for _ in range(args.control_steps):
-        actions = hold(env)
-        move_recipient(env, actions, recipient)
-        keep_healing(env, actions, healer, recipient)
-        row = battle.step(actions, stop_after_heal=stop_after_heal)
+        approach = target if layout == "isolated_ground_attacker" else None
+        actions = t3_actions(env, *slots, approach_target=approach)
+        row = battle.step(actions, stop_after_heal=stop_after_heal, t3_pair=slots)
         if row["healing"]["pair"] == tags:
             anchor = row["decision"]
             break
         if env.frame is None or not env.frame.alive[recipient] or not env.frame.alive[healer]:
             break
 
+    setup = [row["control_heal_state"] for row in battle.rows]
+    wounded = [state["before"] for state in setup
+               if 0 < state["before"]["recipient_hp"] < state["before"]["recipient_max_hp"]]
+    setup_summary = {
+        "decisions": len(setup), "first": setup[0]["before"], "last": setup[-1]["after"],
+        "minimum_recipient_hp": min(state[when]["recipient_hp"] for state in setup for when in ("before", "after")),
+        "wounded_decisions": len(wounded),
+        "wounded_decisions_with_heal_available": sum(bool(state["heal_available"]) for state in wounded),
+        "heal_command_decisions": sum(row["heal_commands"].get(tags[0]) == tags[1] for row in battle.rows),
+        "verified_heal_decision": anchor,
+    }
     if anchor is None:
+        if not wounded:
+            setup_summary["bottleneck"] = "no_wounded_recipient_at_decision_start"
+        elif not setup_summary["wounded_decisions_with_heal_available"]:
+            setup_summary["bottleneck"] = "wounded_recipient_without_available_heal"
+        else:
+            setup_summary["bottleneck"] = "heal_attempt_without_verified_credit"
         battle.pairs("T3")
-        return {"passed": False, "reason": "no_verified_heal_for_control_pair", "decisions": len(battle.rows)}
+        return {"passed": False, "reason": "no_verified_heal_for_control_pair", "setup": setup_summary}
 
     attempt = None
     attack_row = None
@@ -306,14 +374,14 @@ def t3_control(env, seed, case, args):
         for offset in range(1, last_offset + 1):
             if env.frame is None:
                 break
-            actions = hold(env)
-            move_recipient(env, actions, recipient)
-            keep_healing(env, actions, healer, recipient)
+            # Stay close to the healer and keep the ground target within reach during the short waits.
+            actions = t3_actions(env, *slots, approach_target=target)
             if offset == last_offset:
                 attempt = t3_attack(env, actions, recipient, target, offset)
-                attack_row = battle.step(actions, cutoff=True, control_attack=attempt)
+                attack_row = battle.step(actions, cutoff=True, control_attack=attempt,
+                                         t3_pair=slots, step_loops=T3_ATTACK_LOOPS)
             else:
-                battle.step(actions)
+                battle.step(actions, t3_pair=slots)
 
     pair, = [pair for pair in battle.pairs("T3") if pair["decision"] == anchor and pair["tags"] == tags]
     by_offset = {str(offset): damage_for(row, tags[1]) for offset, row in
@@ -346,8 +414,21 @@ def t3_control(env, seed, case, args):
             reason = "attack_issued_without_observed_shot"
         elif not scheduled_hit:
             reason = "no_attributable_impact_in_scheduled_decision"
-    return {"passed": passed, "reason": reason or (None if passed else "unexpected_window_score"), "pair": pair,
+    return {"passed": passed, "reason": reason or (None if passed else "unexpected_window_score"),
+            "setup": setup_summary, "pair": pair,
             "recipient_damage_hp_by_offset": by_offset, "scheduled_attack": attempt, "scheduled_attack_shots": shots}
+
+
+def t3_control(env, seed, case, args):
+    attempts = []
+    for index, layout in enumerate(T3_LAYOUTS):
+        result = {"layout": layout, **t3_trial(env, seed, case, args, layout, index)}
+        attempts.append(result)
+        if result["passed"]:
+            break
+    best = max(attempts, key=lambda trial: (trial["passed"], "pair" in trial))
+    return {**best, "attempts": [{key: trial[key] for key in ("layout", "passed", "reason", "setup")}
+                                for trial in attempts]}
 
 
 def regular_actions(env, rng, policy):
@@ -423,7 +504,8 @@ def run(args):
         raise ValueError("This probe expects normal Terran action and health mechanics")
     args.output.mkdir(parents=True, exist_ok=False)
     tasks = ("T2", "T3") if args.task == "both" else (args.task.upper(),)
-    write_json(args.output / "config.json", {"environment": config, "t3_control_env_overrides": T3_CONTROL_ENV, **{
+    write_json(args.output / "config.json", {"environment": config, "t3_control_env_overrides": T3_CONTROL_ENV,
+                                            "t3_scheduled_attack_loops": T3_ATTACK_LOOPS, **{
         key: value for key, value in vars(args).items() if not isinstance(value, Path)
     }})
     result = {"controls": {}, "regular": None}

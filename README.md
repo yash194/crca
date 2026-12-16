@@ -190,14 +190,16 @@ seeded legal actions with a preference for available attacks and heals. Use
   orders across decisions and checks observed HP loss against the player damage
   counter. `--shot-window` bounds the pending shot evidence in game loops
   (default 16). The pair score uses `--t2-damage-ref` (default 20 HP).
-- **T3** uses a single enemy Marine to injure the Marauder recipient. The
-  Medivac continues healing while the Marauder waits for its scheduled attack.
-  The controls use 24 game loops per decision and longer movement commands to
-  keep the Marauder moving until it is time to shoot. They check damage landing
-  on the final decision of the post-heal window, damage landing after the
-  window, and a window cut short after a verified heal. If the scheduled hit
-  is missing, the summary records recipient survival, legal targets, and any
-  observed shot. A positive heal is assigned only
+- **T3** uses an enemy Marauder to wound the friendly Marauder while the
+  airborne Medivac stays close. The setup and waits use eight-game-loop
+  decisions. The Medivac closes the gap when healing is out of range, and
+  the wounded Marauder moves toward it. A control retries with the original
+  combat layout if the isolated layout fails. A verified heal opens the test
+  window. Only the scheduled attack decision uses 24 game loops so the shot
+  can land. The controls check a hit on the final window decision, a hit after
+  the window, and a window cut short after the heal. The trace records HP,
+  positions, and heal availability before and after each control step.
+  A positive heal is assigned only
   with a sole possible healer, a unique recipient supported by orders or
   commands, and matching observed HP gain. `--window` defaults to 3 decisions
   after the heal, and `--t3-heal-ref` and `--t3-damage-ref` default to 20 HP each.
@@ -205,7 +207,7 @@ seeded legal actions with a preference for available attacks and heals. Use
 To rerun only the three T3 controls, use a fresh output directory.
 
 ```sh
-python -m crca.relational_probe --task t3 --episodes 0 --output runs/t3_controls_v2
+python -m crca.relational_probe --task t3 --episodes 0 --output runs/t3_controls_v3
 ```
 
 `summary.json` reports control verdicts and, for ordinary episodes, eligible

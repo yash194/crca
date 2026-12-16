@@ -10,7 +10,7 @@ from s2clientprotocol.sc2api_pb2 import Action, ResponseObservation
 
 from crca.relational_evidence import DamageTracker, capture, measure_healing
 from crca.relational_probe import (
-    Battle, ProbeEnv, T3_CASES, T3_CONTROL_ENV, counts, run, t2_labels, t3_control, t3_labels,
+    Battle, ProbeEnv, T3_ATTACK_LOOPS, T3_CASES, T3_CONTROL_ENV, counts, run, t2_labels, t3_control, t3_labels,
 )
 
 
@@ -103,7 +103,7 @@ class RelationalEvidenceTests(unittest.TestCase):
         self.assertEqual(mask["reason"], "recipient_damage_unresolved")
 
     def test_measure_captures_lethal_hp_before_native_mutation(self):
-        native = SimpleNamespace(_step_mul=2, _obs=response(0, hp=5))
+        native = SimpleNamespace(_step_mul=8, _obs=response(0, hp=5))
         env = ProbeEnv.__new__(ProbeEnv)
         env._env = SimpleNamespace(env=native)
         env.frame = SimpleNamespace(available_actions=np.ones((3, 2), dtype=bool), alive=np.ones(3, dtype=bool))
@@ -120,13 +120,15 @@ class RelationalEvidenceTests(unittest.TestCase):
                                              observe=lambda: response(step_counter, 5, hp=0, cooldowns=(8, 0)))
 
         def step(actions, *, external_cutoff):
-            native._controller.step(2)
+            native._controller.step(native._step_mul)
             native._obs.observation.raw_data.units[-1].health = 0
             native._obs = native._controller.observe()
             return SimpleNamespace(reward=1.0, terminated=False, truncated=False, outcome=None)
 
         with patch.object(env, "step", step):
-            result = env.measure([1, 1, 1], 0)
+            result = env.measure([1, 1, 1], 0, step_loops=2)
+        self.assertEqual(result["game_loop_after"], 2)
+        self.assertEqual(native._step_mul, 8)
         hit, = result["damage"]["hits"]
         self.assertEqual((hit["target_hp_before"], hit["hp"], hit["source"]), (5, 5, "1"))
 
@@ -166,12 +168,15 @@ class RelationalEvidenceTests(unittest.TestCase):
     def test_t3_control_driver_places_attacks_and_cutoff_at_expected_offsets(self):
         class Fixture:
             roles = ("marauder", "marauder", "medivac")
-            enemy_roles = ("marine", "medivac")
             target_action_offset = 6
 
-            def __init__(self, step_mul=T3_CONTROL_ENV["step_mul"], ground_target_available=True):
-                self.step_mul = step_mul
+            def __init__(self, *, extend_attack=True, ground_target_available=True, require_follow=False,
+                         first_layout_uninjured=False):
+                self.extend_attack = extend_attack
                 self.ground_target_available = ground_target_available
+                self.require_follow = require_follow
+                self.first_layout_uninjured = first_layout_uninjured
+                self.measured_lengths = []
 
             def make_scenario(self, seed):
                 return {"scenario_id": str(seed), "reset_config": {
@@ -181,31 +186,45 @@ class RelationalEvidenceTests(unittest.TestCase):
             def start(self, scenario, window):
                 self.role_by_tag = ROLES
                 self.allies, self.enemies = {0: "1", 1: "2", 2: "3"}, {0: "10", 1: "11"}
-                self.native = SimpleNamespace(_step_mul=self.step_mul, agents={
-                    0: SimpleNamespace(health=40, health_max=125, pos=SimpleNamespace(y=16))})
+                self.enemy_roles = (scenario["reset_config"]["team_gen"]["enemy_team"][0], "medivac")
+                self.uninjured = self.first_layout_uninjured and scenario["t3_layout"] == "isolated_ground_attacker"
+                self.native = SimpleNamespace(_step_mul=T3_CONTROL_ENV["step_mul"], agents={
+                    0: SimpleNamespace(health=125 if self.uninjured else 40, health_max=125,
+                                       pos=SimpleNamespace(x=11, y=16)),
+                    2: SimpleNamespace(health=150, energy=100,
+                                       pos=SimpleNamespace(x=6 if self.require_follow else 9, y=16)),
+                }, enemies={0: SimpleNamespace(health=45, pos=SimpleNamespace(x=15, y=16))})
                 self.frame = SimpleNamespace(available_actions=np.ones((3, 9), dtype=bool),
                                              alive=np.ones(3, dtype=bool))
                 self.frame.available_actions[:, 8:] = False
                 self.frame.available_actions[0, 6] = self.ground_target_available
+                self.frame.available_actions[2, 6] = not self.require_follow
 
-            def measure(self, actions, decision, *, cutoff=False):
+            def measure(self, actions, decision, *, cutoff=False, step_loops=None):
+                loops = (step_loops if self.extend_attack else None) or self.native._step_mul
+                self.measured_lengths.append(loops)
                 unit = self.native.agents[0]
                 healing = None
-                # Apply pressure after the anchor. Without continued healing the recipient dies before the shot.
+                if actions[2] == 4:
+                    self.native.agents[2].pos.x = 9
+                    self.frame.available_actions[2, 6] = True
+                # A distant healer needs to rejoin the Marauder before continuing recovery.
+                # Without continued healing the recipient dies before the shot.
                 if actions[2] == 6:
                     healing = {"status": "verified_pair", "hp": 4, "pair": ["3", "1"]}
-                else:
-                    unit.health = max(0, unit.health - 20)
+                elif not self.uninjured:
+                    unit.health = max(0, unit.health - 10)
                     if not unit.health:
                         self.frame.alive[0] = False
                         self.frame.available_actions[0, 1:] = False
                 damage = None
                 # This fixture models a launch too late for the old eight-loop decision.
-                if actions[0] == 6 and self.step_mul >= 10 and unit.health:
+                if actions[0] == 6 and loops >= 10 and unit.health:
                     damage = {"reconciled": True, "hits": [{"hp": 10, "source": "1", "target": "10",
                                                             "fired_loop": 10}],
                               "shots": [{"source": "1", "loop": 10}]}
-                return row(decision, healing=healing, damage=damage)
+                return {**row(decision, healing=healing, damage=damage),
+                        "heal_commands": {"3": "1"} if healing else {}}
 
         with TemporaryDirectory() as directory:
             args = SimpleNamespace(output=Path(directory), shot_window=16, window=3, control_steps=4,
@@ -217,18 +236,30 @@ class RelationalEvidenceTests(unittest.TestCase):
             self.assertEqual(outcomes[0]["scheduled_attack"]["recipient_hp_before"], 40)
             steps = [json.loads(line) for line in (args.output / "steps.jsonl").read_text().splitlines()]
             self.assertEqual(steps[-1]["collection_cutoff"], "control_post_heal_cutoff")
-            missed = t3_control(Fixture(step_mul=8), 12, "t3_window_boundary", args)
+            missed = t3_control(Fixture(extend_attack=False), 12, "t3_window_boundary", args)
             self.assertFalse(missed["passed"])
             self.assertEqual(missed["reason"], "attack_issued_without_observed_shot")
             airborne = t3_control(Fixture(ground_target_available=False), 12, "t3_window_boundary", args)
             self.assertFalse(airborne["passed"])
             self.assertEqual(airborne["reason"], "no_legal_target_at_scheduled_attack")
             self.assertIsNone(airborne["scheduled_attack"]["issued_target_tag"])
+            following = Fixture(require_follow=True)
+            recovered = t3_control(following, 12, "t3_window_boundary", args)
+            self.assertTrue(recovered["passed"])
+            self.assertEqual(recovered["setup"]["verified_heal_decision"], 1)
+            self.assertEqual(recovered["setup"]["wounded_decisions_with_heal_available"], 1)
+            self.assertEqual(following.measured_lengths, [8, 8, 8, 8, T3_ATTACK_LOOPS])
+            retried = t3_control(Fixture(first_layout_uninjured=True), 12, "t3_truncated_window", args)
+            self.assertTrue(retried["passed"])
+            self.assertEqual(retried["attempts"][0]["reason"], "no_verified_heal_for_control_pair")
+            self.assertEqual(retried["attempts"][0]["setup"]["wounded_decisions"], 0)
+            self.assertEqual(retried["attempts"][0]["setup"]["bottleneck"], "no_wounded_recipient_at_decision_start")
+            self.assertEqual(retried["layout"], "original_combat")
 
     def test_t3_control_timing_is_isolated_from_regular_battles(self):
         with TemporaryDirectory() as directory:
             path = Path(directory)
-            env_args = {"map_name": "10gen_terran", "step_mul": 8, "move_amount": 2,
+            env_args = {"map_name": "10gen_terran", "step_mul": 10, "move_amount": 3,
                         "capability_config": {"n_units": 5, "n_enemies": 5}}
             config = path / "config.json"
             config.write_text(json.dumps({"env_args": env_args}))
