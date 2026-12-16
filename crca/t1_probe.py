@@ -119,6 +119,42 @@ def individual_credit(hp_loss, attacker_tags, damage_ref):
     }
 
 
+def estimate_shared_damage(rows, calibrated_hit_hp, damage_ref):
+    """Check the first nonlethal volley of two identical attackers."""
+    tags = rows[-1]["attacker_tags"]
+    if calibrated_hit_hp is None or len(tags) != 2:
+        return None
+
+    shots = Counter()
+    impact = None
+    for row in rows:
+        for interval in row["intervals"]:
+            loss = interval["effective_hp_loss"]
+            if loss is None or interval["target_dead"]:
+                return None
+            shots.update(interval["cooldown_increase_tags"])
+            if loss > 0:
+                if impact is not None or shots != Counter(tags):
+                    return None
+                impact = loss
+    if impact is None:
+        return None
+
+    expected = len(tags) * calibrated_hit_hp
+    matches = abs(expected - impact) <= HP_TOLERANCE
+    share = impact / len(tags) if matches else None
+    estimated_t1 = min(share / damage_ref, 1.0) if share is not None else None
+    return {
+        "method": "solo_hit_calibration",
+        "calibrated_hp_per_hit": calibrated_hit_hp,
+        "predicted_total_hp_loss": expected,
+        "observed_total_hp_loss": impact,
+        "matches_observed_total": matches,
+        "estimated_effective_hp_by_attacker": dict.fromkeys(tags, share),
+        "estimated_t1_by_attacker": dict.fromkeys(tags, estimated_t1),
+    }
+
+
 def controlled_scenario(env, seed, case):
     scenario = env.make_scenario(seed)
     scenario["scenario_id"] += f"-t1-{case}"
@@ -142,7 +178,8 @@ class DamageProbeEnv(TerranEnv):
     def damage_step(self, actions, target_tag, attacker_tags, damage_ref, *, finer_observations, cutoff):
         actions = validate_actions(self.frame, actions)
         native = self.native
-        before = native._obs
+        # SMACv2 can zero the previous observation's unit HP when that unit dies.
+        observations = [read_observation(native._obs, target_tag, attacker_tags)]
         snapshots = []
         if finer_observations:
             with sample_between_game_loops(native._controller, snapshots, native._step_mul):
@@ -150,10 +187,10 @@ class DamageProbeEnv(TerranEnv):
         else:
             step = self.step(actions, external_cutoff=cutoff)
         after = native._obs
-        observations = [
+        observations.extend(
             read_observation(frame, target_tag, attacker_tags)
-            for frame in [before, *snapshots, after]
-        ]
+            for frame in [*snapshots, after]
+        )
         intervals = damage_intervals(observations)
         losses = [row["effective_hp_loss"] for row in intervals]
         hp_loss = sum(losses) if all(value is not None for value in losses) else None
@@ -220,7 +257,8 @@ def summarize_case(case, rows, *, finer_observations):
         if finer_observations and not part["target_dead"] and part["effective_hp_loss"] is not None
         and part["effective_hp_loss"] > 0 and part["game_loop_after"] - part["game_loop_before"] == 1
     ]
-    typical = Counter(samples).most_common(1)[0][0] if samples and case == "single_lethal" else None
+    solo_case = case != "two_attackers_same_target"
+    typical = Counter(samples).most_common(1)[0][0] if samples and solo_case else None
     would_overkill = (
         typical > lethal["target_hp_before"] + HP_TOLERANCE
         if typical is not None and lethal is not None else None
@@ -245,7 +283,7 @@ def summarize_case(case, rows, *, finer_observations):
             "shared_damage_observed_both_attackers_detected" if ambiguous and len(shots) >= 2
             else "shared_damage_observed_hit_sources_unconfirmed" if ambiguous else "inconclusive"
         )
-    return {
+    summary = {
         "conclusion": conclusion, "decisions": len(rows),
         "decisions_with_positive_hp_loss": len(positive),
         "single_attacker_credit_steps": sum(row["status"] == "sole_attacker" for row in rows),
@@ -253,18 +291,24 @@ def summarize_case(case, rows, *, finer_observations):
         "team_score_comparisons": len(confirmed_score_matches),
         "team_score_matches_target_hp_loss": sum(confirmed_score_matches),
         "typical_nonlethal_hp_loss_per_game_loop": typical,
-        "nonlethal_calibration_sample_count": len(samples) if case == "single_lethal" else None,
+        "nonlethal_calibration_sample_count": len(samples) if solo_case else None,
         "lethal_interval": lethal, "lethal_step_team_score_damage": (
             lethal_step["team_score_damage"] if lethal_step else None
         ),
+        "lethal_step_t1_by_attacker": lethal_step["t1_by_attacker"] if lethal_step else None,
         "empirical_overkill_candidate": would_overkill,
         "cooldown_increase_tags": sorted({
             tag for row in rows for part in row["intervals"] for tag in part["cooldown_increase_tags"]
         }),
     }
+    if not solo_case:
+        summary["shared_damage_estimate"] = next(
+            (row["shared_damage_estimate"] for row in rows if row.get("shared_damage_estimate")), None
+        )
+    return summary
 
 
-def run_case(env, case, seed, args):
+def run_case(env, case, seed, args, *, calibrated_hit_hp=None):
     scenario = controlled_scenario(env, seed, case)
     env.reset(scenario)
     attackers = [i for i, role in enumerate(env.roles) if role != SUPPORT_ROLE]
@@ -284,8 +328,10 @@ def run_case(env, case, seed, args):
             finer_observations=args.sample_game_loops, cutoff=decision + 1 == args.max_steps,
         )
         row.update(case=case, decision=decision, scenario_id=scenario["scenario_id"])
-        append_json(args.output / "steps.jsonl", row)
         rows.append(row)
+        if case == "two_attackers_same_target" and row["status"] == "ambiguous_attackers":
+            row["shared_damage_estimate"] = estimate_shared_damage(rows, calibrated_hit_hp, args.damage_ref)
+        append_json(args.output / "steps.jsonl", row)
         positive = (row["effective_target_hp_lost"] or 0) > 0
         if case == "single_nonlethal" and positive and not row["target_dead"]:
             break
@@ -327,8 +373,12 @@ def main():
         runtime = SmacRuntime(env_args, args.map_file)
         write_json(args.output / "runtime.json", runtime.metadata)
         with enable_score(), DamageProbeEnv(env_args, args.seed, runtime=runtime) as env:
+            calibrated_hit_hp = None
             for index, case in enumerate(cases):
-                result["cases"][case] = run_case(env, case, args.seed + index, args)
+                summary = run_case(env, case, args.seed + index, args, calibrated_hit_hp=calibrated_hit_hp)
+                result["cases"][case] = summary
+                if summary["typical_nonlethal_hp_loss_per_game_loop"] is not None:
+                    calibrated_hit_hp = summary["typical_nonlethal_hp_loss_per_game_loop"]
     except Exception as error:
         result.update(status="blocked", error=f"{type(error).__name__}: {error}", traceback=traceback.format_exc())
         write_json(args.output / "summary.json", result)

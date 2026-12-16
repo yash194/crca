@@ -146,7 +146,8 @@ lethal hit, and two attackers sharing a target. The other allied slots are
 Medivacs. The lethal case weakens the target through ordinary attacks and uses
 an observed death to cap effective damage at the target's remaining HP. It
 compares the lethal HP loss with a typical earlier nonlethal drop as evidence of
-possible overkill.
+possible overkill. Check `lethal_interval` and `lethal_step_t1_by_attacker` in
+the summary for the final hit.
 
 Read `summary.json` for each case verdict and `steps.jsonl` for the actual
 target HP, change in StarCraft II's team damage counter, cooldown changes and
@@ -155,6 +156,13 @@ per-attacker T1 score. The candidate score is effective HP lost divided by
 target needs a death observation before it can be scored as lethal. When both
 attackers could have contributed, their individual scores remain unknown and
 the target's total effective HP loss is still reported.
+
+The shared-target control also checks whether a nonlethal volley from both
+identical Marauders agrees with the damage per hit measured in an earlier solo
+case from the same command. If both shots are detected by impact and the total
+agrees, `shared_damage_estimate` shows the inferred damage and T1 score for
+each attacker. These estimates are for this control. The logs preserve unknown
+individual credit for the shared hit.
 
 By default the probe collects intermediate game loops inside each decision for
 finer timing. Use `--case single_lethal` to select a particular case. The probe
