@@ -60,12 +60,12 @@ def load_teacher(path, device):
     return teacher, checkpoint
 
 
-def frozen_fingerprint(teacher):
-    """Verify the teacher stays frozen and fingerprint actor, online and target states."""
+def frozen_fingerprint(teacher, *extra_modules):
+    """Verify and fingerprint the teacher and any additional frozen modules."""
     digest = sha256()
-    for model in (teacher.actors, teacher.critic, teacher.target):
+    for model in (teacher.actors, teacher.critic, teacher.target, *extra_modules):
         if model.training or any(p.requires_grad or p.grad is not None for p in model.parameters()):
-            raise RuntimeError("Phase 4 teacher must stay frozen and gradient-free")
+            raise RuntimeError("Frozen teacher and auxiliary modules must stay gradient-free")
         for name, tensor in model.state_dict().items():
             digest.update(name.encode())
             digest.update(tensor.detach().cpu().contiguous().numpy().tobytes())
@@ -199,16 +199,16 @@ def decision_mean(values, mask, *, include_empty=False):
     return float(per_step.mean() if include_empty else per_step[counts > 0].mean())
 
 
-def subset_metrics(data, predictions, mask, constant, sign_threshold, *, include_empty=False):
-    labels, estimated = data.advantage[mask], predictions[mask]
+def subset_metrics(targets, predictions, mask, constant, sign_threshold, *, include_empty=False):
+    labels, estimated = targets[mask], predictions[mask]
     signed = np.abs(labels) > sign_threshold
-    mse = decision_mean((predictions - data.advantage) ** 2, mask, include_empty=include_empty)
-    zero_mse = decision_mean(data.advantage ** 2, mask, include_empty=include_empty)
-    mean_mse = decision_mean((data.advantage - constant) ** 2, mask, include_empty=include_empty)
+    mse = decision_mean((predictions - targets) ** 2, mask, include_empty=include_empty)
+    zero_mse = decision_mean(targets ** 2, mask, include_empty=include_empty)
+    mean_mse = decision_mean((targets - constant) ** 2, mask, include_empty=include_empty)
     reference = min(zero_mse, mean_mse) if mse is not None else None
     return {
         "count": len(labels), "decisions": int(mask.any(-1).sum()), "mse": mse,
-        "mae": decision_mean(np.abs(predictions - data.advantage), mask, include_empty=include_empty),
+        "mae": decision_mean(np.abs(predictions - targets), mask, include_empty=include_empty),
         "target_mean": float(labels.mean()) if len(labels) else None,
         "target_std": float(labels.std()) if len(labels) else None,
         "prediction_mean": float(estimated.mean()) if len(estimated) else None,
@@ -224,11 +224,11 @@ def subset_metrics(data, predictions, mask, constant, sign_threshold, *, include
 
 
 def prediction_metrics(data, predictions, constant, sign_threshold):
-    result = subset_metrics(data, predictions, data.active, constant, sign_threshold, include_empty=True)
+    result = subset_metrics(data.advantage, predictions, data.active, constant, sign_threshold, include_empty=True)
     choices = data.legal.sum(-1) >= 2
-    result["with_action_choice"] = subset_metrics(data, predictions, data.active & choices, constant, sign_threshold)
+    result["with_action_choice"] = subset_metrics(data.advantage, predictions, data.active & choices, constant, sign_threshold)
     result["forced_actions"] = int((data.active & ~choices).sum())
-    result["role"] = {role: subset_metrics(data, predictions, data.active & (data.role == index),
+    result["role"] = {role: subset_metrics(data.advantage, predictions, data.active & (data.role == index),
                                           constant, sign_threshold)
                       for index, role in enumerate(TERRAN_ROLES)}
     return result

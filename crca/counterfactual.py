@@ -5,6 +5,8 @@ from dataclasses import dataclass
 import torch
 from torch import Tensor
 
+from .relation import active_pairs
+
 
 @dataclass(frozen=True)
 class Counterfactuals:
@@ -50,3 +52,67 @@ def individual_counterfactuals(critic, states, histories, actions, descriptor,
     baseline = (values * probabilities.masked_fill(~legal, 0)).sum(dim=-1)
     advantages = (actual[:, None] - baseline).masked_fill(~active, 0)
     return Counterfactuals(actual, values, baseline, advantages, legal)
+
+
+@dataclass(frozen=True)
+class PairCounterfactuals:
+    actual: Tensor
+    singles: Tensor
+    doubles: Tensor
+    interactions: Tensor
+    pairs: Tensor
+    both_changed: Tensor
+
+
+@torch.no_grad()
+def pairwise_counterfactuals(critic, states, histories, actions, descriptor,
+                            available, active, replacements, *, chunk_size=4096):
+    """Four-value signed interactions using one consistent legal replacement per slot.
+
+    Evaluate each changed single slot once and each unordered double once. Unchanged
+    replacements reuse the corresponding actual or single value and have exactly zero
+    interaction. All pair outputs are symmetric with invalid entries zero.
+    """
+    if chunk_size < 1:
+        raise ValueError("Counterfactual chunk size must be positive")
+    if replacements.shape != actions.shape or replacements.dtype != torch.long:
+        raise ValueError("Replacements must be integer actions aligned with the recorded joint action")
+    if ((replacements < 0) | (replacements >= available.shape[-1])).any():
+        raise ValueError("Replacement index is out of bounds")
+    if not available.gather(-1, replacements[..., None]).squeeze(-1)[active].all():
+        raise ValueError("Every active replacement must be legal")
+
+    actual = critic(states, histories, actions, descriptor)
+    changed = active & (replacements != actions)
+    singles = actual[:, None].expand_as(actions).clone().masked_fill(~active, 0)
+    for indices in changed.nonzero().split(chunk_size):
+        if not len(indices):
+            continue
+        rows, agents = indices.unbind(-1)
+        joint = actions[rows].clone()
+        joint[torch.arange(len(rows), device=rows.device), agents] = replacements[rows, agents]
+        singles[rows, agents] = critic(states[rows], histories[rows], joint, descriptor[rows])
+
+    pairs = active_pairs(active)
+    both_changed = pairs & changed[..., :, None] & changed[..., None, :]
+    doubles = actual.new_zeros(pairs.shape)
+    interactions = torch.zeros_like(doubles)
+
+    # If at least one action is unchanged, the double is a cached single (or actual).
+    rows, i, j = (pairs & ~both_changed).triu(1).nonzero(as_tuple=True)
+    double = torch.where(changed[rows, i], singles[rows, i], singles[rows, j])
+    doubles[rows, i, j] = doubles[rows, j, i] = double
+
+    for indices in both_changed.triu(1).nonzero().split(chunk_size):
+        if not len(indices):
+            continue
+        rows, i, j = indices.unbind(-1)
+        joint = actions[rows].clone()
+        local = torch.arange(len(rows), device=rows.device)
+        joint[local, i] = replacements[rows, i]
+        joint[local, j] = replacements[rows, j]
+        double = critic(states[rows], histories[rows], joint, descriptor[rows])
+        delta = actual[rows] - singles[rows, i] - singles[rows, j] + double
+        doubles[rows, i, j] = doubles[rows, j, i] = double
+        interactions[rows, i, j] = interactions[rows, j, i] = delta
+    return PairCounterfactuals(actual, singles, doubles, interactions, pairs, both_changed)

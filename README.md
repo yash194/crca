@@ -145,3 +145,58 @@ sign accuracy is reported on labels above `--sign-threshold` (default 0.001).
 The completion gate records whether held-out prediction MSE beats the stronger
 constant baseline. A completed smoke run establishes execution. Representation
 quality requires a sufficiently informative native teacher and held-out data.
+
+## Original Phase 5 on `version1`
+
+Learn relational representations from the completed Phase 4 run, using the
+same native Phase 3 checkpoint and the original disjoint rollout batches.
+The actors, online/target critics and contribution model stay frozen. Phase 5
+trains the shared query, key and value projections and a symmetric signed pair
+head. The saved batches allow this stage to run offline without a StarCraft II
+process.
+
+```sh
+python -m crca.phase5 --teacher runs/native_teacher/latest.pt \
+  --phase4 runs/phase4_smoke --output runs/phase5_smoke --epochs 2
+```
+
+For the full isolated experiment, point `--phase4` at the 64-training-episode,
+24-validation-episode Phase 4 run and use `--epochs 20` (default). Keep the
+original `contribution.pt`, `train_batch.npz`, `validation_batch.npz`,
+`scenarios.jsonl` and `validation_scenarios.jsonl` together in that directory.
+The contribution checkpoint's teacher hash is checked against `--teacher`.
+Use a fresh output directory for each experiment.
+
+For each valid decision, the frozen encoder produces an `N × 32` contribution
+matrix. Shared bias-free query, key and value projections compute scaled
+dot-product attention with dead slots and self-edges masked. The residual
+`C_tilde = C + beta * W @ V` uses `beta=1` by default. A shared
+`64 → 64 → 1` linear-output pair head averages the two input orders to predict
+one signed interaction for each unordered living pair.
+
+The frozen target critic evaluates `Q(actual) - Q(replace i) - Q(replace j) +
+Q(replace both)` consistently across the four joint actions, reusing cached
+single replacements. The default replaces living agents' actions with legal
+stop (action 1). If stop is unavailable, a legal replacement is sampled from
+the frozen policy. `--replacement policy` is a separate seeded experiment
+that samples a replacement for each living slot. All pair evaluations hold
+the state, target histories and other agents' actions fixed. If either
+replacement equals its recorded action, the interaction target is exactly
+zero. Training uses mean squared error over unordered living pairs per
+decision, then averages valid decisions (including zero loss for decisions
+with fewer than two living agents).
+
+| File | What to inspect |
+|---|---|
+| `config.json` | Teacher and encoder hashes, Phase 4 split provenance, replacement mode and seed |
+| `train_targets.npz`, `validation_targets.npz` | Individual contributions, recorded/replacement actions, actual/single/double critic values, signed labels, masks and row provenance |
+| `metrics.jsonl` | Epoch 0 and later pair MSE, MAE, signed accuracy, coverage, zero and train-mean baselines, skill, same-role/cross-role/support and individual role-pair metrics |
+| `metrics.jsonl` attention diagnostics | Row-sum and masking errors, prediction symmetry, entropy by living-agent count and query/key/value/pair-head gradients |
+| `relation.pt`, `*_predictions.npz` | Trained attention and pair head, enriched `N × 32` contexts, `N × N` attention and signed pair predictions |
+| `summary.json` | Frozen-module, split, legality and four-value identity checks; held-out skill gates for all pairs and both-changed pairs |
+
+Examine held-out error against the stronger constant baseline, especially for
+pairs with both actions replaced. A high proportion of unchanged replacements
+can make all-pair errors artificially small. Inspect target spread, sign
+coverage and attention entropy alongside the numerical correctness gates.
+Phase 6 will use the relational representations in the native team critic.
