@@ -99,3 +99,49 @@ To continue the base learner, give `--resume` the previous checkpoint, use a new
 ```
 
 Resume restores the next training scenario, optimizer states and target-sampling RNG. It starts a fresh StarCraft II process. Inspect the logged native reward denominator and runtime metadata when comparing resumed runs, since the simulator process state can affect reproducibility.
+
+## Original Phase 4 on `version1`
+
+Fit the shared individual-contribution representation described in Phase 4 of
+the **CRCA Detailed Implementation Roadmap**. The encoder maps the online
+critic history, selected action (one-hot), unit type and regime descriptor
+through a 64-wide hidden layer to a 32-dimensional embedding. A signed linear
+advantage head reads that embedding and the regime descriptor. Its target is
+the chosen joint action's native target value minus the policy-weighted value
+of the agent's legal alternatives, holding other agents' actions fixed.
+
+Use a trained native Phase 3 checkpoint. If one is already available, start
+directly with the Phase 4 command. Otherwise, produce a checkpoint first.
+
+```sh
+python -m crca.phase3 train --output runs/native_teacher --steps 5000 --eval-episodes 20
+
+python -m crca.phase4 --teacher runs/native_teacher/latest.pt \
+  --output runs/phase4_smoke --train-episodes 4 --eval-episodes 2 --epochs 2
+```
+
+Phase 4 freezes the actors, online critic and target critic, then collects
+disjoint training and validation episode streams using the frozen policy. It
+uses online histories for encoder inputs and target histories for detached
+advantage labels. Only the shared encoder and advantage head are trained by
+the active-agent mean squared error, averaged across valid decision rows.
+The default run collects 64 training and 24 validation episodes and optimizes
+for 20 epochs. These sizes are starting points for isolated representation
+testing. The saved rollout split and fitted weights are available for Phase 5
+diagnostics.
+
+| File | What to inspect |
+|---|---|
+| `config.json`, `runtime.json` | Native teacher identity and SHA-256, seed, model and simulator settings |
+| `train_batch.npz`, `validation_batch.npz` | Frozen complete episode batches for subsequent relation experiments |
+| `train_targets.npz`, `validation_targets.npz` | Model inputs, active masks, native actual values, legal counterfactual values, policy weights, baselines, advantages, baseline residuals and row provenance |
+| `metrics.jsonl` | Initial and per-epoch training/validation MSE, MAE, target/prediction scale, prior constant MSEs, skill, sign accuracy and coverage, role-wise and choice-only metrics |
+| `contribution.pt`, `*_predictions.npz` | Trained shared model, teacher metadata, embeddings and predicted advantages in fixed slots |
+| `summary.json` | Native rollout results, frozen-teacher and counterfactual identity checks, and held-out prediction gate |
+
+The constant comparisons predict zero and the mean advantage estimated on the
+training split, using the same per-decision weighting as the loss. Advantage
+sign accuracy is reported on labels above `--sign-threshold` (default 0.001).
+The completion gate records whether held-out prediction MSE beats the stronger
+constant baseline. A completed smoke run establishes execution. Representation
+quality requires a sufficiently informative native teacher and held-out data.
