@@ -2,6 +2,7 @@
 
 import argparse
 from dataclasses import asdict, dataclass
+from hashlib import sha256
 import json
 from pathlib import Path
 import sys
@@ -103,7 +104,7 @@ def episode_and_trace(env, learner, *, scenario, action_seed, retries, output, s
             return episode, policy.trace()["selected_log_probabilities"], attempt - 1
 
 
-def evaluate(learner, runtime, env_args, seed, settings, progress, output):
+def evaluate(learner, runtime, env_args, seed, settings, progress, output, *, budget=None):
     start = perf_counter()
     episodes, excluded = [], 0
     with TerranEnv(env_args, seed_for(seed, 2), runtime=runtime) as env:
@@ -118,6 +119,7 @@ def evaluate(learner, runtime, env_args, seed, settings, progress, output):
             excluded += attempts
     batch = EpisodeBatch.from_episodes(episodes)
     online_q, credit = learner.evaluate_batch(batch)
+    learner.save_diagnostic_artifacts(output)
     labels = returns_to_go(batch, learner.config.gamma)
     outcomes = np.repeat([episode.summary["outcome"] for episode in episodes], batch.filled.sum(axis=1))
     fit = progress.return_reference
@@ -136,6 +138,7 @@ def evaluate(learner, runtime, env_args, seed, settings, progress, output):
         })
     result = {
         "update": progress.updates, "training_env_steps": progress.environment_steps,
+        "evaluation_budget": progress.environment_steps if budget is None else budget,
         "policy": "frozen_masked_categorical",
         "performance": summarize([episode.summary for episode in episodes], excluded, perf_counter() - start),
         "q_vs_discounted_return": calibration(online_q, labels, fit),
@@ -180,6 +183,7 @@ def checkpoint(path, learner, progress, identity, env):
         "actor_optimizer": learner.actor_optimizer.state_dict(),
         "critic_optimizer": learner.critic_optimizer.state_dict(),
         "target_rng_state": learner.target_generator.get_state(),
+        "learner_extra": learner.extra_checkpoint(),
     }, temporary)
     temporary.replace(path)
 
@@ -197,13 +201,21 @@ def restore(saved, learner, identity, env):
     learner.actor_optimizer.load_state_dict(saved["actor_optimizer"])
     learner.critic_optimizer.load_state_dict(saved["critic_optimizer"])
     learner.target_generator.set_state(saved["target_rng_state"])
+    learner.restore_extra_checkpoint(saved.get("learner_extra", {}))
     return progress
 
 
-def run_phase3(args):
-    environment = json.loads(args.config.read_text())
+def run_phase3(args, *, learner_setup=None, extra_config=None):
+    """Shared native on-policy training driver; Phase 6 can activate a joint learner on resume."""
+    saved = torch.load(args.resume, map_location="cpu", weights_only=True) if args.resume else None
+    inherited = saved["identity"] if saved is not None and learner_setup is not None else None
+    environment = inherited["environment"] if inherited else json.loads(args.config.read_text())
     settings = json.loads(args.training_config.read_text())
-    learning = LearnerConfig(**settings.pop("learning"))
+    learning_settings = settings.pop("learning")
+    learning = LearnerConfig(**(inherited["learning"] if inherited else learning_settings))
+    if inherited:
+        for key in ("actor_hidden_width", "critic_hidden_width", "mlp_width"):
+            settings[key] = inherited[key]
     settings.setdefault("torch_threads", 1)
     if "discount" in environment and float(environment["discount"]) != learning.gamma:
         raise ValueError("Environment discount and learner gamma must agree")
@@ -221,7 +233,6 @@ def run_phase3(args):
     device = torch.device(args.device)
     if device.type not in ("cpu", "cuda") or (device.type == "cuda" and not torch.cuda.is_available()):
         raise ValueError("Use cpu or an available cuda device")
-    saved = torch.load(args.resume, map_location="cpu", weights_only=True) if args.resume else None
     seed = args.seed if args.seed is not None else saved["identity"]["seed"] if saved else 2026
     if not 0 <= seed < 2**32:
         raise ValueError("Seed must fit in an unsigned 32-bit integer")
@@ -232,6 +243,8 @@ def run_phase3(args):
         "environment": environment, "trainer": settings, "learning": asdict(learning),
         "seed": seed, "device": str(device), "torch_version": str(torch.__version__),
         "max_new_updates": args.updates, "resume": str(args.resume) if args.resume else None,
+        "resume_sha256": sha256(args.resume.read_bytes()).hexdigest() if args.resume else None,
+        **(extra_config or {}),
     })
 
     env_args = environment["env_args"]
@@ -252,14 +265,18 @@ def run_phase3(args):
         }
         with TerranEnv(env_args, seed_for(seed, 1), runtime=runtime) as env:
             learner = make_learner(env, settings, learning, seed, device)
-            if saved:
+            if learner_setup is not None:
+                learner, progress, identity = learner_setup(learner, saved, identity, env, output)
+            elif saved:
                 progress = restore(saved, learner, identity, env)
-                if progress.environment_steps >= settings["max_env_steps"]:
-                    raise ValueError("Resume budget must exceed the checkpoint's training steps")
+            if saved and progress.environment_steps >= settings["max_env_steps"]:
+                raise ValueError("Resume budget must exceed the checkpoint's training steps")
             write_json(output / "schema.json", {
                 **asdict(env.spec), "critic_input_width": learner.critic.input_width,
                 "actor_parameters": sum(p.numel() for p in learner.actors.parameters()),
                 "critic_parameters": sum(p.numel() for p in learner.critic.parameters()),
+                "target_parameters": sum(p.numel() for p in learner.target.parameters()),
+                "correction_input_width": getattr(learner.critic, "correction_input_width", None),
                 "observation_features": env.obs_features, "state_features": env.state_features,
             })
             checkpoint(output / "latest.pt", learner, progress, identity, env)
@@ -272,9 +289,11 @@ def run_phase3(args):
                         "index": index, "sc2_seed": seed_for(seed, 2),
                         "action_seed": seed_for(seed, 6, index, wide=True), **scenario,
                     }) + "\n")
-            if not saved and settings.get("eval_at_start", True):
+            if (not saved or learner_setup is not None or args.eval_at_start is True) and settings.get("eval_at_start", True):
                 latest_eval = evaluate(learner, runtime, env_args, seed, settings, progress, output)
                 eval_steps += latest_eval["performance"]["environment_steps"]
+                if learner_setup is not None:
+                    checkpoint(output / "latest.pt", learner, progress, identity, env)
             while progress.environment_steps < settings["max_env_steps"]:
                 collection_start = perf_counter()
                 episodes, logs = [], []
@@ -346,10 +365,14 @@ def run_phase3(args):
                     args.updates is not None and new_updates >= args.updates
                 )
                 if progress.environment_steps >= next_eval or done:
-                    latest_eval = evaluate(learner, runtime, env_args, seed, settings, progress, output)
+                    budget = (settings["max_env_steps"] if progress.environment_steps >= settings["max_env_steps"]
+                              else next_eval if progress.environment_steps >= next_eval else progress.environment_steps)
+                    latest_eval = evaluate(learner, runtime, env_args, seed, settings, progress, output, budget=budget)
                     eval_steps += latest_eval["performance"]["environment_steps"]
                     checkpoint(output / f"step_{progress.environment_steps:08d}.pt",
                                learner, progress, identity, env)
+                    if learner_setup is not None:
+                        checkpoint(output / "latest.pt", learner, progress, identity, env)
                     next_eval = (progress.environment_steps // settings["eval_every_steps"] + 1) * settings["eval_every_steps"]
                 if done:
                     break
@@ -390,6 +413,11 @@ def inspect_update(args):
             {int(a): float(values[a]) for a in np.flatnonzero(legal)}
             for legal, values in zip(saved["counterfactual_legal"][index], saved["counterfactual_q"][index])
         ]
+        for key in ("base_q_before_update", "correction_before_update", "contributions", "relational_context",
+                    "attention", "predicted_advantage", "predicted_interactions", "pair_replacements",
+                    "pair_single_q", "pair_double_q", "pair_target", "pair_mask", "pair_both_changed"):
+            if key in saved:
+                result[key] = saved[key][index].tolist()
     print(json.dumps(result, indent=2, allow_nan=False))
     return 0
 

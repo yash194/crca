@@ -200,3 +200,115 @@ pairs with both actions replaced. A high proportion of unchanged replacements
 can make all-pair errors artificially small. Inspect target spread, sign
 coverage and attention entropy alongside the numerical correctness gates.
 Phase 6 will use the relational representations in the native team critic.
+
+## Original Phase 6 on `version1` — joint native relational CRCA
+
+The complete Version 1 learner activates the Phase 4 encoder and Phase 5
+attention after native Phase 3 warm-up. The reference activation initializes the
+new modules with a recorded seed, preserves the existing online and lagged
+target base critic, actors, Adam moments and next training scenario, and adds a
+near-zero correction MLP. The isolated Phase 4 and 5 runs remain diagnostic
+experiments. The same native Phase 3 checkpoint is sufficient to start Phase 6.
+
+For each joint action, the critic computes
+
+```text
+c_i     = contribution_encoder([critic_history_i, one_hot(action_i), type_i, z])
+C_tilde = masked_self_attention(C)
+Q_total = B(b) + F([b, flatten(C_tilde)])
+L_TD    = 0.5 * mean_valid((stop_gradient(y) - Q_total)^2)
+L_total = L_TD + lambda_c * L_c + lambda_r * L_r
+```
+
+Here `b` is the original 500-wide critic input in the default 5v5 regime,
+and the correction receives 660 features. The target includes only the
+forward-path networks (critic GRUs, base, encoder, attention and correction).
+Every legal replacement and sampled bootstrap action recomputes the
+action-dependent embeddings, attention and correction. Pair targets reuse the
+cached actual and single-replacement values. All teacher labels are detached
+and cached before the online update. The same native actor loss uses the cached
+full-critic individual advantages, with the actors remaining decentralized.
+
+### Run from a trained native checkpoint
+
+Start with a one-update smoke test. Use the exact native Phase 3 checkpoint
+you previously used for Phase 4/5 if available.
+
+```sh
+python -m crca.phase6 train --teacher runs/native_teacher/latest.pt \
+  --output runs/phase6_smoke --updates 1 --eval-episodes 2
+```
+
+The default auxiliary coefficients are `--lambda-c 0.1 --lambda-r 0.1`,
+with `--beta 1`, legal stop replacements and learned attention. They are pilot
+settings. Use the gradient and held-out metrics to choose coefficients on
+validation data. `--replacement policy` tests policy-sampled legal baselines.
+`--attention-mode uniform` keeps the value projection trainable while fixing
+attention to the mean over eligible teammates. Alignment is disabled.
+
+For a complete run starting from scratch, request a warm-up and cumulative
+training-step budget. The native parent is saved alongside the joint run.
+
+```sh
+python -m crca.phase6 train --warmup-steps 5000 --steps 10000 \
+  --output runs/version1_full --eval-episodes 20
+```
+
+The parent checkpoint is `runs/version1_full_warmup/latest.pt`. The joint run
+is `runs/version1_full`. `--steps` counts native environment decisions including
+warm-up. A full episode may cross the requested boundary. If `--steps` is
+omitted, the Phase 3 training configuration's step budget is added to the
+parent's count. `--updates` caps new joint updates only. Training and validation
+episode budgets, evaluation cadence and thread settings use `--training-config`
+(the ordinary `configs/phase3_toy.json` by default). Phase 6 inherits the parent
+environment, network widths, native learning settings and seed.
+
+To continue a joint checkpoint, choose a fresh run directory and a larger
+cumulative step budget. The original auxiliary configuration, optimizer state,
+target lag, replacement/TD RNG and fixed diagnostic data are restored.
+
+```sh
+python -m crca.phase6 train --resume runs/version1_full/latest.pt \
+  --output runs/version1_continue --steps 15000
+python -m crca.phase6 inspect runs/version1_continue --episode 0 --step 0
+```
+
+### Matched pilot and metrics
+
+Use the same native parent, cumulative step budget, episode budget and
+validation scenarios for a native-only control and the relational learner.
+For example, given a warm-up parent trained through 5000 steps:
+
+```sh
+python -m crca.phase3 train --resume runs/native_teacher/latest.pt \
+  --output runs/base_control --steps 10000 --eval-episodes 20 --eval-at-start
+python -m crca.phase6 train --teacher runs/native_teacher/latest.pt \
+  --output runs/relational --steps 10000 --eval-episodes 20
+python -m crca.phase6 compare --base runs/base_control --relational runs/relational
+```
+
+The comparison checks matched scenario IDs, seeds and parent hash, reports
+paired native win and return differences at common requested evaluation
+budgets, and includes actual environment steps to expose boundary overshoot.
+Repeat the relational command with `--attention-mode uniform` and a new output
+directory for the attention control.
+
+| Artifact | What to inspect |
+|---|---|
+| `activation.json`, `config.json`, `schema.json` | Parent provenance, warm-up step count, initialization seed, preserved target lag, module sizes |
+| `updates.jsonl` | TD, individual and pair losses, weighted losses, each loss's gradient on each critic module, full-critic actor gradients, entropy, KL, returns, Q/base/correction RMS, memory and evaluation counts |
+| `updates.jsonl` → `relational_credit` | Current individual and pair MSE, constants, skill, signed credit, role slices, attention entropy and masking, four-value identity and replacement counts |
+| `evaluations.jsonl` → `target_counterfactuals` | Held-out current credit metrics and `fixed_diagnostic` metrics, native win rate, return and Q calibration, with actual and requested evaluation budgets |
+| `fixed_diagnostic_batch.npz`, `fixed_diagnostic_targets.npz` | First joint held-out batch and its original target snapshot; repeat evaluation uses the same data and labels to measure representation drift |
+| `last_update.npz`, `last_batch.npz` | Pre-update teacher targets, legal alternative values, actual/single/double Q values, predicted advantages, attention, enriched contexts and pair masks |
+| `latest.pt`, `step_*.pt`, `summary.json` | Resumable native/relational experiment state and final run status |
+
+The initial evaluation reports correction RMS relative to base RMS before
+joint updates. The auxiliary metrics on fresh batches use the current teacher;
+the fixed diagnostics retain their initial targets and baseline constants. An
+evaluation before the first joint update uses zero as the constant predictor;
+later fresh evaluations use the preceding training batch's fitted constants.
+Keep the initial evaluation enabled for a fixed probe at activation. Runtime
+gradient metrics are computed before clipping and include both raw and weighted
+loss contributions. Process peak RSS is a lifetime process high-water mark;
+CUDA peak allocated memory is measured per update when using CUDA.

@@ -30,13 +30,19 @@ class ContributionModel(nn.Module):
             nn.Linear(hidden_width, 1),
         )
 
+    def encode(self, features, active):
+        features = features.masked_fill(~active[..., None], 0)
+        return self.encoder(features).masked_fill(~active[..., None], 0)
+
+    def predict_advantage(self, embeddings, descriptor, active):
+        descriptor = descriptor.masked_fill(~active[..., None], 0)
+        advantages = self.advantage_head(torch.cat((embeddings, descriptor), dim=-1)).squeeze(-1)
+        return advantages.masked_fill(~active, 0)
+
     def forward(self, features, active):
         """Preserve the fixed slot axis and zero inactive embeddings and predictions."""
-        features = features.masked_fill(~active[..., None], 0)
-        embeddings = self.encoder(features).masked_fill(~active[..., None], 0)
-        descriptor = features[..., -self.descriptor_width:]
-        advantages = self.advantage_head(torch.cat((embeddings, descriptor), dim=-1)).squeeze(-1)
-        return embeddings, advantages.masked_fill(~active, 0)
+        embeddings = self.encode(features, active)
+        return embeddings, self.predict_advantage(embeddings, features[..., -self.descriptor_width:], active)
 
 
 def contribution_loss(predictions, advantages, active):

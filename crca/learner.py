@@ -1,7 +1,7 @@
 """One on-policy batch update for the base recurrent actor–critic."""
 
 from copy import deepcopy
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from math import isfinite
 
 import numpy as np
@@ -42,10 +42,35 @@ class TeacherBatch:
     next_actions: Tensor
 
 
+@dataclass(frozen=True)
+class DecisionInputs:
+    states: Tensor
+    histories: Tensor
+    actions: Tensor
+    descriptor: Tensor
+    unit_types: Tensor
+    active: Tensor
+    available: Tensor
+
+    def values(self, critic):
+        return critic(self.states, self.histories, self.actions, self.descriptor,
+                      unit_types=self.unit_types, active=self.active)
+
+
+@dataclass(frozen=True)
+class CriticObjective:
+    values: Tensor
+    td_loss: Tensor
+    total_loss: Tensor
+    metrics: dict = field(default_factory=dict)
+    arrays: dict = field(default_factory=dict)
+
+
 @torch.no_grad()
 def polyak_update(target, online, tau):
-    for frozen, learned in zip(target.parameters(), online.parameters(), strict=True):
-        frozen.lerp_(learned, tau)
+    online_parameters = dict(online.named_parameters())
+    for name, frozen in target.named_parameters():
+        frozen.lerp_(online_parameters[name], tau)
 
 
 def policy_loss(selected_logs, entropy, advantages, filled, entropy_weight):
@@ -84,8 +109,27 @@ class BaseLearner:
     def _tensor(self, values, dtype=None):
         return torch.as_tensor(values, dtype=dtype, device=self.device)
 
+    def decision_inputs(self, batch, histories):
+        rows, steps = self._tensor(batch.filled).nonzero(as_tuple=True)
+        return DecisionInputs(self._tensor(batch.states, self.dtype)[rows, steps], histories[rows, steps],
+                              self._tensor(batch.actions, torch.long)[rows, steps],
+                              self._tensor(batch.regime_descriptor, self.dtype)[rows],
+                              self._tensor(batch.unit_types, self.dtype)[rows],
+                              self._tensor(batch.active_transitions)[rows, steps],
+                              self._tensor(batch.available_actions)[rows, steps])
+
+    def individual_credit(self, inputs, probabilities):
+        return individual_counterfactuals(
+            self.target, inputs.states, inputs.histories, inputs.actions, inputs.descriptor,
+            probabilities, inputs.available, inputs.active, chunk_size=self.config.counterfactual_chunk,
+            unit_types=inputs.unit_types,
+        )
+
+    def extend_teacher(self, cached, inputs, probabilities, pair_generator):
+        return cached
+
     @torch.no_grad()
-    def teacher(self, batch, probabilities, *, generator=None):
+    def teacher(self, batch, probabilities, *, generator=None, pair_generator=None):
         """Use the pre-update target history, critic and actor probabilities."""
         rows, steps = self._tensor(batch.filled).nonzero(as_tuple=True)
         states = self._tensor(batch.states, self.dtype)
@@ -105,25 +149,33 @@ class BaseLearner:
             targets[bootstrap] += self.config.gamma * self.target(
                 states[next_rows, next_steps], histories[next_rows, next_steps],
                 next_joint, descriptors[next_rows],
+                unit_types=self._tensor(batch.unit_types, self.dtype)[next_rows],
+                active=self._tensor(batch.alive)[next_rows, next_steps],
             )
             next_actions[bootstrap] = next_joint
-        counterfactuals = individual_counterfactuals(
-            self.target, states[rows, steps], histories[rows, steps],
-            actions[rows, steps], descriptors[rows], probabilities[rows, steps],
-            self._tensor(batch.available_actions)[rows, steps],
-            self._tensor(batch.active_transitions)[rows, steps],
-            chunk_size=self.config.counterfactual_chunk,
-        )
-        return TeacherBatch(targets, counterfactuals, next_actions)
+        inputs = self.decision_inputs(batch, histories)
+        decision_probabilities = probabilities[rows, steps]
+        counterfactuals = self.individual_credit(inputs, decision_probabilities)
+        cached = TeacherBatch(targets, counterfactuals, next_actions)
+        return self.extend_teacher(cached, inputs, decision_probabilities, pair_generator)
 
     def values(self, batch):
-        rows, steps = self._tensor(batch.filled).nonzero(as_tuple=True)
-        histories = self.critic.histories(batch)
-        return self.critic(
-            self._tensor(batch.states, self.dtype)[rows, steps],
-            histories[rows, steps], self._tensor(batch.actions, torch.long)[rows, steps],
-            self._tensor(batch.regime_descriptor, self.dtype)[rows],
-        )
+        return self.decision_inputs(batch, self.critic.histories(batch)).values(self.critic)
+
+    def critic_objective(self, batch, teacher):
+        values = self.values(batch)
+        td_loss = 0.5 * (teacher.targets - values).square().mean()
+        return CriticObjective(values, td_loss, td_loss)
+
+    def extra_checkpoint(self):
+        return {}
+
+    def restore_extra_checkpoint(self, saved):
+        if saved:
+            raise ValueError("Unexpected auxiliary state in a base checkpoint")
+
+    def save_diagnostic_artifacts(self, output):
+        pass
 
     def _credit_metrics(self, batch, actor, credit):
         rows, steps = self._tensor(batch.filled).nonzero(as_tuple=True)
@@ -171,9 +223,10 @@ class BaseLearner:
             if not isfinite(log_error) or log_error > 1e-5:
                 raise ValueError(f"Rollout policy differs from replay by {log_error:g}")
         teacher = self.teacher(batch, actor.probabilities.detach())
-        joint_values = self.values(batch)
+        objective = self.critic_objective(batch, teacher)
+        joint_values = objective.values
         delta = teacher.targets - joint_values
-        td_loss = 0.5 * delta.square().mean()
+        td_loss = objective.td_loss
         advantages = torch.zeros_like(actor.selected_log_probabilities)
         advantages[filled] = teacher.counterfactuals.advantages
         actor_loss, pg_loss, entropy_bonus = policy_loss(
@@ -181,12 +234,12 @@ class BaseLearner:
             filled, self.config.entropy_weight,
         )
         if not torch.isfinite(teacher.counterfactuals.values).all() or not torch.isfinite(
-            torch.stack([td_loss, actor_loss]),
+            torch.stack([objective.total_loss, td_loss, actor_loss]),
         ).all():
             raise FloatingPointError("Nonfinite critic values, TD loss or actor loss")
         self.actor_optimizer.zero_grad(set_to_none=True)
         self.critic_optimizer.zero_grad(set_to_none=True)
-        td_loss.backward()
+        objective.total_loss.backward()
         critic_norm = nn.utils.clip_grad_norm_(
             self.critic.parameters(), self.config.max_grad_norm, error_if_nonfinite=True,
         )
@@ -232,6 +285,7 @@ class BaseLearner:
             "bootstraps": int(batch.bootstrap_allowed.sum()),
             "padding_transitions": batch.filled.size - int(filled.sum()),
             **self._credit_metrics(batch, actor, teacher.counterfactuals),
+            **objective.metrics,
         }
         arrays = {
             "batch_row_time": np.argwhere(batch.filled),
@@ -245,6 +299,7 @@ class BaseLearner:
             "advantage": teacher.counterfactuals.advantages.cpu().numpy(),
             "actor_probabilities_before": actor.probabilities[:, :-1][filled].detach().cpu().numpy(),
             "actor_probabilities_after": updated.probabilities[:, :-1][filled].cpu().numpy(),
+            **objective.arrays,
         }
         return metrics, arrays
 
@@ -252,12 +307,6 @@ class BaseLearner:
     def evaluate_batch(self, batch):
         actor = self.actors.replay(batch, include_terminal_frames=False)
         rows, steps = self._tensor(batch.filled).nonzero(as_tuple=True)
-        histories = self.target.histories(batch)
-        credit = individual_counterfactuals(
-            self.target, self._tensor(batch.states, self.dtype)[rows, steps],
-            histories[rows, steps], self._tensor(batch.actions, torch.long)[rows, steps],
-            self._tensor(batch.regime_descriptor, self.dtype)[rows], actor.probabilities[rows, steps],
-            self._tensor(batch.available_actions)[rows, steps], actor.active_transitions[rows, steps],
-            chunk_size=self.config.counterfactual_chunk,
-        )
+        inputs = self.decision_inputs(batch, self.target.histories(batch))
+        credit = self.individual_credit(inputs, actor.probabilities[rows, steps])
         return self.values(batch).cpu().numpy(), self._credit_metrics(batch, actor, credit)

@@ -21,14 +21,17 @@ class MaskedSelfAttention(nn.Module):
         self.scale = sqrt(query_width)
         self.beta = beta
 
-    def forward(self, contributions, active):
+    def forward(self, contributions, active, *, uniform=False):
         contributions = contributions.masked_fill(~active[..., None], 0)
         eligible = active_pairs(active)
-        scores = self.query(contributions) @ self.key(contributions).transpose(-2, -1) / self.scale
-        scores = scores.masked_fill(~eligible, -torch.inf)
-        # An isolated agent (or padding) has a zero attention row, without softmax(-inf).
-        scores = scores.masked_fill(~eligible.any(-1, keepdim=True), 0)
-        weights = torch.softmax(scores, dim=-1).masked_fill(~eligible, 0)
+        if uniform:
+            weights = eligible.to(contributions.dtype) / eligible.sum(-1, keepdim=True).clamp_min(1)
+        else:
+            scores = self.query(contributions) @ self.key(contributions).transpose(-2, -1) / self.scale
+            scores = scores.masked_fill(~eligible, -torch.inf)
+            # An isolated agent (or padding) has a zero attention row, without softmax(-inf).
+            scores = scores.masked_fill(~eligible.any(-1, keepdim=True), 0)
+            weights = torch.softmax(scores, dim=-1).masked_fill(~eligible, 0)
         context = contributions + self.beta * (weights @ self.value(contributions))
         return context.masked_fill(~active[..., None], 0), weights
 

@@ -40,7 +40,7 @@ def load_teacher(path, device):
     if saved.get("format_version") != 1 or "actor_architecture" not in saved:
         raise ValueError("Use a trained Phase 3 checkpoint containing actors, critic and target critic")
     identity = saved["identity"]
-    if "task_rewards" in identity or saved["critic_architecture"].get("task_width", 0):
+    if "task_rewards" in identity or "phase6" in identity or saved["critic_architecture"].get("task_width", 0):
         raise ValueError("Original Phase 4 requires a native-only Phase 3 checkpoint from Version 1")
     if saved["progress"]["updates"] == 0:
         raise ValueError("The native checkpoint has zero updates. Train Phase 3 before fitting its advantages.")
